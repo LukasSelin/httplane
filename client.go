@@ -35,6 +35,16 @@ type TokenBucket struct {
 	Capacity int
 	Refill   int
 	Period   time.Duration
+	Burst    *BurstPool
+}
+
+// BurstPool is an alternative token bucket used when the steady bucket lacks
+// enough tokens. A request's cost is charged wholly to one bucket.
+type BurstPool struct {
+	Capacity     int
+	Refill       int
+	Period       time.Duration
+	ReserveBelow Priority
 }
 
 // Client submits requests to a shared scheduler before sending them with HTTP.
@@ -124,6 +134,9 @@ func NewClient(options ...Option) *Client {
 	buckets := make([]TokenBucket, 0, len(cfg.buckets))
 	for _, b := range cfg.buckets {
 		if b.Capacity > 0 && b.Refill > 0 && b.Period > 0 {
+			if b.Burst != nil && (b.Burst.Capacity <= 0 || b.Burst.Refill <= 0 || b.Burst.Period <= 0) {
+				b.Burst = nil
+			}
 			buckets = append(buckets, b)
 		}
 	}
@@ -134,8 +147,12 @@ func NewClient(options ...Option) *Client {
 		}
 	}
 	for _, b := range buckets {
-		if maxQuotaCost == 0 || b.Capacity < maxQuotaCost {
-			maxQuotaCost = b.Capacity
+		capacity := b.Capacity
+		if b.Burst != nil && b.Burst.Capacity > capacity {
+			capacity = b.Burst.Capacity
+		}
+		if maxQuotaCost == 0 || capacity < maxQuotaCost {
+			maxQuotaCost = capacity
 		}
 	}
 	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, maxQuotaCost: maxQuotaCost, finished: make(chan struct{}, cfg.maxInFlight), metrics: cfg.metrics}

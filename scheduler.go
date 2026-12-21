@@ -131,7 +131,13 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 		windows[i].limit = l
 	}
 	for i, b := range configs {
-		buckets[i] = bucketState{config: b, tokens: float64(b.Capacity), updated: time.Now()}
+		now := time.Now()
+		state := bucketState{config: b, tokens: float64(b.Capacity), updated: now}
+		if b.Burst != nil {
+			state.burstTokens = float64(b.Burst.Capacity)
+			state.burstUpdated = now
+		}
+		buckets[i] = state
 	}
 	var timer *time.Timer
 	defer func() {
@@ -199,7 +205,7 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 				if c.metrics != nil {
 					passScanned++
 				}
-				if allowedCost(windows, candidate.hints.EstimatedCost) && bucketsAllowedCost(buckets, candidate.hints.EstimatedCost, now) {
+				if allowedCost(windows, candidate.hints.EstimatedCost) && bucketsAllowedCost(buckets, candidate.hints.EstimatedCost, candidate.hints.Priority, now) {
 					idx = i
 					break
 				}
@@ -225,7 +231,7 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 				windows[i].costs = append(windows[i].costs, j.hints.EstimatedCost)
 				windows[i].total += j.hints.EstimatedCost
 			}
-			consumeBucketsCost(buckets, now, j.hints.EstimatedCost)
+			consumeBucketsCost(buckets, now, j.hints.EstimatedCost, j.hints.Priority)
 			<-c.queuedSlots
 			inFlight++
 			if c.metrics != nil {
@@ -302,9 +308,11 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 }
 
 type bucketState struct {
-	config  TokenBucket
-	tokens  float64
-	updated time.Time
+	config       TokenBucket
+	tokens       float64
+	updated      time.Time
+	burstTokens  float64
+	burstUpdated time.Time
 }
 
 func (b *bucketState) refill(now time.Time) {
@@ -316,13 +324,31 @@ func (b *bucketState) refill(now time.Time) {
 		b.updated = now
 	}
 }
+func (b *bucketState) refillBurst(now time.Time) {
+	if b.config.Burst == nil {
+		return
+	}
+	if now.After(b.burstUpdated) {
+		p := b.config.Burst
+		b.burstTokens += now.Sub(b.burstUpdated).Seconds() * float64(p.Refill) / p.Period.Seconds()
+		if b.burstTokens > float64(p.Capacity) {
+			b.burstTokens = float64(p.Capacity)
+		}
+		b.burstUpdated = now
+	}
+}
 func bucketsAllowed(bs []bucketState, now time.Time) bool {
 	return bucketsAllowedCost(bs, 1, now)
 }
-func bucketsAllowedCost(bs []bucketState, cost int, now time.Time) bool {
+func bucketsAllowedCost(bs []bucketState, cost int, priority Priority, now time.Time) bool {
 	for i := range bs {
-		bs[i].refill(now)
-		if bs[i].tokens < float64(cost) {
+		b := &bs[i]
+		b.refill(now)
+		b.refillBurst(now)
+		if b.tokens >= float64(cost) {
+			continue
+		}
+		if b.config.Burst == nil || b.burstTokens < float64(cost) || (priority < b.config.Burst.ReserveBelow && b.burstTokens < float64(b.config.Burst.Capacity)) {
 			return false
 		}
 	}
@@ -331,10 +357,16 @@ func bucketsAllowedCost(bs []bucketState, cost int, now time.Time) bool {
 func consumeBuckets(bs []bucketState, now time.Time) {
 	consumeBucketsCost(bs, now, 1)
 }
-func consumeBucketsCost(bs []bucketState, now time.Time, cost int) {
+func consumeBucketsCost(bs []bucketState, now time.Time, cost int, priority Priority) {
 	for i := range bs {
-		bs[i].refill(now)
-		bs[i].tokens -= float64(cost)
+		b := &bs[i]
+		b.refill(now)
+		b.refillBurst(now)
+		if b.tokens >= float64(cost) {
+			b.tokens -= float64(cost)
+		} else {
+			b.burstTokens -= float64(cost)
+		}
 	}
 }
 func admissionWait(ws []usage, bs []bucketState, cooldown, now time.Time) (time.Duration, bool) {
@@ -457,7 +489,7 @@ func queueAdmissionWait(queue []*job, ws []usage, bs []bucketState, cooldown, no
 	var best time.Duration
 	found := false
 	for _, j := range queue {
-		wait, blocked := admissionWaitCost(ws, bs, j.hints.EstimatedCost, now)
+		wait, blocked := admissionWaitCost(ws, bs, j.hints.EstimatedCost, j.hints.Priority, now)
 		if !blocked {
 			return 0, false
 		}
@@ -467,7 +499,7 @@ func queueAdmissionWait(queue []*job, ws []usage, bs []bucketState, cooldown, no
 	}
 	return best, found
 }
-func admissionWaitCost(ws []usage, bs []bucketState, cost int, now time.Time) (time.Duration, bool) {
+func admissionWaitCost(ws []usage, bs []bucketState, cost int, priority Priority, now time.Time) (time.Duration, bool) {
 	var wait time.Duration
 	blocked := false
 	for _, u := range ws {
@@ -496,8 +528,20 @@ func admissionWaitCost(ws []usage, bs []bucketState, cost int, now time.Time) (t
 	}
 	for i := range bs {
 		bs[i].refill(now)
-		if bs[i].tokens < float64(cost) {
-			d := time.Duration((float64(cost) - bs[i].tokens) * bs[i].config.Period.Seconds() / float64(bs[i].config.Refill) * float64(time.Second))
+		bs[i].refillBurst(now)
+		b := &bs[i]
+		if b.tokens < float64(cost) {
+			d := time.Duration((float64(cost) - b.tokens) * b.config.Period.Seconds() / float64(b.config.Refill) * float64(time.Second))
+			if b.config.Burst != nil && b.burstTokens >= float64(cost) && (priority >= b.config.Burst.ReserveBelow || b.burstTokens >= float64(b.config.Burst.Capacity)) {
+				d = 0
+			}
+			if b.config.Burst != nil && priority < b.config.Burst.ReserveBelow && b.burstTokens < float64(b.config.Burst.Capacity) {
+				p := b.config.Burst
+				full := time.Duration((float64(p.Capacity) - b.burstTokens) * p.Period.Seconds() / float64(p.Refill) * float64(time.Second))
+				if full < d {
+					d = full
+				}
+			}
 			if !blocked || d > wait {
 				wait, blocked = d, true
 			}

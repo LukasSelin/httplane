@@ -30,6 +30,15 @@ A single scheduler instance owns quota state shared by its workers. Requests are
 
 `WithEstimatedQuotaCost` applies one integer cost uniformly to every configured rolling window and token bucket. Omitted or zero cost means one; negative costs return `ErrInvalidQuotaCost`, and costs larger than any configured limit or bucket capacity return `ErrQuotaCostExceedsLimit` before using queue capacity. Queue order remains based on the scheduling hints. If the highest ranked queued request cannot currently fit, the scheduler can start the first later request that fits; aging still promotes waiting requests every 30 seconds. Thus a large cost does not permanently block smaller requests, though repeated arrivals can delay it until aging raises its rank.
 
+A token bucket's optional `Burst` pool is an alternative source of tokens within that one limit. Requests use the steady bucket first and use the pool only when the steady bucket cannot cover their full cost; costs are never split. Unlike a second `WithTokenBucket`, which is a separate conjunctive limit and requires tokens in both buckets, a burst pool adds capacity and refill allowance to its parent bucket. `ReserveBelow` keeps the pool for requests at or above that caller-set priority until the pool is full; aging does not change this reservation check. For example:
+
+```go
+httplane.WithTokenBucket("api", httplane.TokenBucket{
+	Capacity: 2, Refill: 2, Period: time.Second,
+	Burst: &httplane.BurstPool{Capacity: 30, Refill: 30, Period: time.Minute, ReserveBelow: httplane.PriorityNormal},
+})
+```
+
 `WithCategory` and `WithCacheKey` store metadata only. They do not partition quotas, change ordering, cache responses, or deduplicate requests. `WithRetryPolicy` records caller-managed intent only; `Client.Do` does not apply its attempts or backoff and never replays requests automatically.
 
 ## Features
