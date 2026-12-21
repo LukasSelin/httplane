@@ -15,14 +15,74 @@ type result struct {
 	err      error
 }
 type job struct {
-	ctx        context.Context
-	req        *http.Request
-	hints      ScheduleHints
-	sequence   uint64
-	enqueuedAt time.Time
-	result     chan result
-	mu         sync.Mutex
-	abandoned  bool
+	ctx         context.Context
+	req         *http.Request
+	hints       ScheduleHints
+	sequence    uint64
+	enqueuedAt  time.Time
+	submittedAt time.Time
+	result      chan result
+	mu          sync.Mutex
+	abandoned   bool
+}
+
+type schedulerMetrics struct {
+	mu              sync.Mutex
+	passes          uint64
+	passDuration    time.Duration
+	maxPassDuration time.Duration
+	scanned         uint64
+	admissions      uint64
+	queueHighWater  int
+	startLatencies  []time.Duration
+}
+
+type schedulerMetricsSnapshot struct {
+	passes          uint64
+	passDuration    time.Duration
+	maxPassDuration time.Duration
+	scanned         uint64
+	admissions      uint64
+	queueHighWater  int
+	startLatencies  []time.Duration
+}
+
+func (m *schedulerMetrics) recordPass(duration time.Duration, scanned, admissions uint64, latencies []time.Duration, queueLength int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.passes++
+	m.passDuration += duration
+	if duration > m.maxPassDuration {
+		m.maxPassDuration = duration
+	}
+	m.scanned += scanned
+	m.admissions += admissions
+	m.startLatencies = append(m.startLatencies, latencies...)
+	if queueLength > m.queueHighWater {
+		m.queueHighWater = queueLength
+	}
+}
+
+func (m *schedulerMetrics) snapshot() schedulerMetricsSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return schedulerMetricsSnapshot{
+		passes: m.passes, passDuration: m.passDuration, maxPassDuration: m.maxPassDuration,
+		scanned: m.scanned, admissions: m.admissions, queueHighWater: m.queueHighWater,
+		startLatencies: append([]time.Duration(nil), m.startLatencies...),
+	}
+}
+
+func (m *schedulerMetrics) reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.passes = 0
+	m.passDuration = 0
+	m.maxPassDuration = 0
+	m.scanned = 0
+	m.admissions = 0
+	m.queueHighWater = 0
+	m.startLatencies = nil
 }
 
 func (j *job) abandon() {
@@ -82,8 +142,27 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 	var sequence uint64
 	inFlight := 0
 	var tick <-chan time.Time
+	enqueue := func(j *job) {
+		sequence++
+		j.sequence = sequence
+		j.enqueuedAt = time.Now()
+		queue = append(queue, j)
+		if c.metrics != nil {
+			c.metrics.mu.Lock()
+			if len(queue) > c.metrics.queueHighWater {
+				c.metrics.queueHighWater = len(queue)
+			}
+			c.metrics.mu.Unlock()
+		}
+	}
 
 	for {
+		var passStarted time.Time
+		if c.metrics != nil {
+			passStarted = time.Now()
+		}
+		var passScanned, passAdmissions uint64
+		var passLatencies []time.Duration
 		select {
 		case <-c.closeSignal:
 			for _, j := range queue {
@@ -115,6 +194,9 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 		for len(queue) > 0 && inFlight < c.maxInFlight && !now.Before(cooldown) {
 			idx := -1
 			for i, candidate := range queue {
+				if c.metrics != nil {
+					passScanned++
+				}
 				if allowedCost(windows, candidate.hints.EstimatedCost) && bucketsAllowedCost(buckets, candidate.hints.EstimatedCost, now) {
 					idx = i
 					break
@@ -144,6 +226,12 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 			consumeBucketsCost(buckets, now, j.hints.EstimatedCost)
 			<-c.queuedSlots
 			inFlight++
+			if c.metrics != nil {
+				passAdmissions++
+				if !j.submittedAt.IsZero() {
+					passLatencies = append(passLatencies, time.Since(j.submittedAt))
+				}
+			}
 			go func(j *job) {
 				req := j.req.WithContext(j.ctx)
 				resp, err := c.http.Do(req)
@@ -179,13 +267,25 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 				tick = timer.C
 			}
 		}
+		if c.metrics != nil {
+			c.metrics.recordPass(time.Since(passStarted), passScanned, passAdmissions, passLatencies, len(queue))
+		}
 
 		select {
 		case j := <-c.requests:
-			sequence++
-			j.sequence = sequence
-			j.enqueuedAt = time.Now()
-			queue = append(queue, j)
+			enqueue(j)
+			// Collect senders that are already waiting before starting another
+			// full queue sort. This amortizes ordering work during bursts while
+			// keeping the drain nonblocking for request-start responsiveness.
+		drainArrivals:
+			for {
+				select {
+				case queued := <-c.requests:
+					enqueue(queued)
+				default:
+					break drainArrivals
+				}
+			}
 		case <-tick:
 		case <-c.finished:
 			inFlight--

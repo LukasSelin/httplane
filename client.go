@@ -54,6 +54,7 @@ type Client struct {
 	cooldownMu   sync.Mutex
 	cooldown     time.Time
 	finished     chan struct{}
+	metrics      *schedulerMetrics
 }
 
 // Option configures a Client.
@@ -65,6 +66,13 @@ type clientConfig struct {
 	buckets     []TokenBucket
 	maxQueued   int
 	maxInFlight int
+	metrics     *schedulerMetrics
+}
+
+// withSchedulerMetrics enables internal pass instrumentation for benchmarks.
+// It is intentionally unexported so it does not add a public metrics API.
+func withSchedulerMetrics(metrics *schedulerMetrics) Option {
+	return func(cfg *clientConfig) { cfg.metrics = metrics }
 }
 
 // WithTokenBucket adds a token-bucket limit. Invalid buckets are ignored.
@@ -130,7 +138,7 @@ func NewClient(options ...Option) *Client {
 			maxQuotaCost = b.Capacity
 		}
 	}
-	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, maxQuotaCost: maxQuotaCost, finished: make(chan struct{}, cfg.maxInFlight)}
+	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, maxQuotaCost: maxQuotaCost, finished: make(chan struct{}, cfg.maxInFlight), metrics: cfg.metrics}
 	if c.http == nil {
 		c.http = http.DefaultClient
 	}
@@ -241,7 +249,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request, options ...RequestOp
 	if c.maxQuotaCost > 0 && cfg.hints.EstimatedCost > c.maxQuotaCost {
 		return nil, ErrQuotaCostExceedsLimit
 	}
-	j := &job{ctx: ctx, req: req, hints: cfg.hints, result: make(chan result, 1)}
+	j := &job{ctx: ctx, req: req, hints: cfg.hints, result: make(chan result, 1), submittedAt: time.Now()}
 	select {
 	case <-c.closeSignal:
 		return nil, ErrClientClosed
