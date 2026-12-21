@@ -14,7 +14,8 @@ type result struct {
 type job struct {
 	ctx      context.Context
 	req      *http.Request
-	priority Priority
+	hints ScheduleHints
+	sequence uint64
 	result   chan result
 }
 type usage struct {
@@ -32,6 +33,7 @@ func (c *Client) schedule(limits []RateLimit) {
 		windows[i].limit = l
 	}
 	var timer *time.Timer
+	var sequence uint64
 	var tick <-chan time.Time
 
 	for {
@@ -43,7 +45,7 @@ func (c *Client) schedule(limits []RateLimit) {
 			}
 		}
 		queue = kept
-		sort.SliceStable(queue, func(i, j int) bool { return queue[i].priority > queue[j].priority })
+		sort.SliceStable(queue, func(i, j int) bool { return before(queue[i], queue[j]) })
 
 		now := time.Now()
 		for i := range windows {
@@ -86,6 +88,8 @@ func (c *Client) schedule(limits []RateLimit) {
 
 		select {
 		case j := <-c.requests:
+			sequence++
+			j.sequence = sequence
 			queue = append(queue, j)
 		case <-tick:
 		case <-c.closeOnce:
@@ -95,6 +99,18 @@ func (c *Client) schedule(limits []RateLimit) {
 			return
 		}
 	}
+}
+
+func before(a, b *job) bool {
+	aDeadline, bDeadline := !a.hints.Deadline.IsZero(), !b.hints.Deadline.IsZero()
+	if aDeadline != bDeadline { return aDeadline }
+	if aDeadline {
+		aStart := a.hints.Deadline.Add(-a.hints.ExpectedDuration)
+		bStart := b.hints.Deadline.Add(-b.hints.ExpectedDuration)
+		if !aStart.Equal(bStart) { return aStart.Before(bStart) }
+	}
+	if a.hints.Value != b.hints.Value { return a.hints.Value > b.hints.Value }
+	return a.sequence < b.sequence
 }
 
 func (u *usage) expire(now time.Time) {

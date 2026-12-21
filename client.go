@@ -7,16 +7,6 @@ import (
 	"time"
 )
 
-// Priority controls which queued request is selected first. Higher values run first.
-type Priority int
-
-const (
-	PriorityLow Priority = iota
-	PriorityNormal
-	PriorityHigh
-	PriorityCritical
-)
-
 // RateLimit permits Limit requests in each rolling Window.
 type RateLimit struct {
 	Name   string
@@ -76,12 +66,20 @@ func NewClient(options ...Option) *Client {
 
 // RequestOption configures an individual request.
 type RequestOption func(*requestConfig)
-type requestConfig struct{ priority Priority }
+type requestConfig struct{ hints ScheduleHints }
 
-// WithPriority sets the request's queue priority.
-func WithPriority(priority Priority) RequestOption {
-	return func(cfg *requestConfig) { cfg.priority = priority }
+// ScheduleHints describe a request's importance and expected completion timing.
+// Value is an arbitrary caller-defined score; larger values are more important.
+// Deadline means the response should be ready by that time.
+type ScheduleHints struct {
+	Value float64
+	ExpectedDuration time.Duration
+	Deadline time.Time
 }
+
+func WithValue(v float64) RequestOption { return func(cfg *requestConfig) { cfg.hints.Value = v } }
+func WithExpectedDuration(d time.Duration) RequestOption { return func(cfg *requestConfig) { cfg.hints.ExpectedDuration = d } }
+func WithDeadline(t time.Time) RequestOption { return func(cfg *requestConfig) { cfg.hints.Deadline = t } }
 
 // Do waits for its turn, then executes req. The request context can cancel queued
 // work or interrupt the underlying HTTP request.
@@ -92,13 +90,13 @@ func (c *Client) Do(ctx context.Context, req *http.Request, options ...RequestOp
 	if ctx == nil {
 		return nil, errors.New("httplane: nil context")
 	}
-	cfg := requestConfig{priority: PriorityNormal}
+	cfg := requestConfig{}
 	for _, option := range options {
 		if option != nil {
 			option(&cfg)
 		}
 	}
-	j := &job{ctx: ctx, req: req, priority: cfg.priority, result: make(chan result, 1)}
+	j := &job{ctx: ctx, req: req, hints: cfg.hints, result: make(chan result, 1)}
 	select {
 	case <-c.done:
 		return nil, errors.New("httplane: client is closed")
