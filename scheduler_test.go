@@ -1,7 +1,9 @@
 package httplane
 
 import (
+	"context"
 	"math"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -80,4 +82,117 @@ func TestPriorityAgingIntervals(t *testing.T) {
 	if !beforeAt(a, b, now, 0) {
 		t.Fatal("equal priorities, deadlines, and values should retain submission order")
 	}
+}
+
+func TestAdmissionWaitCostAgreesWithBurstEligibility(t *testing.T) {
+	now := time.Unix(100, 0)
+	config := TokenBucket{
+		Capacity: 1, Refill: 1, Period: time.Hour,
+		Burst: &BurstPool{Capacity: 10, Refill: 1, Period: time.Hour, ReserveBelow: PriorityNormal},
+	}
+	tests := []struct {
+		name        string
+		burstTokens float64
+		priority    Priority
+		wantBlocked bool
+	}{
+		{name: "unreserved priority uses a partly drained pool", burstTokens: 4, priority: PriorityNormal},
+		{name: "reserved priority uses a full pool", burstTokens: 10, priority: PriorityLow},
+		{name: "reserved priority waits for a partly drained pool", burstTokens: 9, priority: PriorityLow, wantBlocked: true},
+		{name: "empty pool blocks every priority", burstTokens: 0, priority: PriorityCritical, wantBlocked: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The steady bucket is empty, so only the burst pool can admit.
+			buckets := []bucketState{{config: config, updated: now, burstTokens: tt.burstTokens, burstUpdated: now}}
+			if got := !bucketsAllowedCost(buckets, 1, tt.priority, now); got != tt.wantBlocked {
+				t.Fatalf("bucketsAllowedCost blocked = %v, want %v", got, tt.wantBlocked)
+			}
+			wait, blocked := admissionWaitCost(nil, buckets, 1, tt.priority, now)
+			if blocked != tt.wantBlocked {
+				t.Fatalf("admissionWaitCost blocked = %v, want %v", blocked, tt.wantBlocked)
+			}
+			if blocked && wait <= 0 {
+				t.Fatalf("blocked request has wait %v, want a positive wait", wait)
+			}
+		})
+	}
+}
+
+func TestSchedulerIdlesWhileBurstEligibleRequestWaitsForInFlightSlot(t *testing.T) {
+	metrics := &schedulerMetrics{}
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	client := NewClient(
+		withSchedulerMetrics(metrics),
+		WithMaxInFlightRequests(1),
+		WithTokenBucket("api", TokenBucket{
+			Capacity: 1, Refill: 1, Period: time.Hour,
+			Burst: &BurstPool{Capacity: 10, Refill: 1, Period: time.Hour},
+		}),
+		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			started <- struct{}{}
+			<-release
+			return responseFor(req, "ok"), nil
+		})}),
+	)
+	defer client.Close()
+
+	done := make(chan error, 2)
+	submit := func() { done <- doAndClose(client) }
+	waitFor := func(what string, ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatalf("%s did not start", what)
+		}
+	}
+
+	// The first request takes the only in-flight slot and the steady token.
+	go submit()
+	waitFor("first request", started)
+	metrics.reset()
+	// The second fits the burst pool but has no in-flight slot to run in.
+	go submit()
+	deadline := time.Now().Add(time.Second)
+	for metrics.snapshot().queueHighWater < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("second request was not queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	metrics.reset()
+	time.Sleep(100 * time.Millisecond)
+	if passes := metrics.snapshot().passes; passes > 10 {
+		t.Errorf("scheduler ran %d passes while waiting for an in-flight slot, want it to idle", passes)
+	}
+
+	close(release)
+	waitFor("second request", started)
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Do error = %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("request did not finish")
+		}
+	}
+}
+
+// doAndClose sends one request through client and closes any response body.
+func doAndClose(client *Client) error {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(context.Background(), req)
+	if resp != nil {
+		if closeErr := resp.Body.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}
+	return err
 }
