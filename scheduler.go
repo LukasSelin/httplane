@@ -185,7 +185,9 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 		}
 		queue = kept
 		now := time.Now()
-		sort.SliceStable(queue, func(i, j int) bool { return beforeAt(queue[i], queue[j], now) })
+		// Submission sequence is the final tie-breaker, so every production job
+		// has a deterministic position without the extra work of a stable sort.
+		sort.Slice(queue, func(i, j int) bool { return beforeAt(queue[i], queue[j], now) })
 
 		cooldown := c.cooldownUntil()
 		for i := range windows {

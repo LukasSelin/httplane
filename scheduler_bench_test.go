@@ -89,6 +89,6 @@ func benchmarkWindows(dimensions int, now time.Time) []usage {
 
 // Keep benchmark ordering identical to the scheduler's production comparator.
 func sortJobsAt(queue []*job, now time.Time) {
-	// Insertion sort would not represent production cost; use sort.SliceStable.
-	sort.SliceStable(queue, func(i, j int) bool { return beforeAt(queue[i], queue[j], now) })
+	// Match production sorting; sequence is the comparator's final tie-breaker.
+	sort.Slice(queue, func(i, j int) bool { return beforeAt(queue[i], queue[j], now) })
 }
