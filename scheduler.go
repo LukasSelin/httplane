@@ -241,6 +241,9 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 				}
 			}
 			go func(j *job) {
+				if c.onAdmit != nil {
+					c.onAdmit(Admission{Context: j.ctx, Request: j.req, Priority: j.hints.Priority, Cost: j.hints.EstimatedCost, Waited: time.Since(j.submittedAt)})
+				}
 				req := j.req.WithContext(j.ctx)
 				resp, err := c.http.Do(req)
 				if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
@@ -295,6 +298,7 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 				}
 			}
 		case <-tick:
+		case <-c.cooldownChanged:
 		case <-c.finished:
 			inFlight--
 		case <-c.closeSignal:

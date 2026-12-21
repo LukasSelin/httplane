@@ -51,21 +51,32 @@ type BurstPool struct {
 // A Client is safe for concurrent use. Close stops accepting queued work; requests
 // already executing are allowed to finish.
 type Client struct {
-	http          *http.Client
-	requests      chan *job
-	done          chan struct{}
-	closeOnce     sync.Once
-	closeSignal   chan struct{}
-	lifecycleMu   sync.Mutex
-	closing       bool
-	queuedSlots   chan struct{}
-	maxInFlight   int
-	maxQuotaCost  int
-	priorityAging time.Duration
-	cooldownMu    sync.Mutex
-	cooldown      time.Time
-	finished      chan struct{}
-	metrics       *schedulerMetrics
+	http            *http.Client
+	requests        chan *job
+	done            chan struct{}
+	closeOnce       sync.Once
+	closeSignal     chan struct{}
+	lifecycleMu     sync.Mutex
+	closing         bool
+	queuedSlots     chan struct{}
+	maxInFlight     int
+	maxQuotaCost    int
+	priorityAging   time.Duration
+	cooldownMu      sync.Mutex
+	cooldown        time.Time
+	finished        chan struct{}
+	metrics         *schedulerMetrics
+	onAdmit         func(Admission)
+	cooldownChanged chan struct{}
+}
+
+// Admission describes a request the scheduler has just admitted.
+type Admission struct {
+	Context  context.Context
+	Request  *http.Request
+	Priority Priority
+	Cost     int
+	Waited   time.Duration
 }
 
 // Option configures a Client.
@@ -80,7 +91,12 @@ type clientConfig struct {
 	priorityAging    time.Duration
 	priorityAgingSet bool
 	metrics          *schedulerMetrics
+	onAdmit          func(Admission)
 }
+
+// WithOnAdmit registers a callback that runs on each admitted request's
+// goroutine just before the request is sent. Calls may run concurrently.
+func WithOnAdmit(f func(Admission)) Option { return func(cfg *clientConfig) { cfg.onAdmit = f } }
 
 // withSchedulerMetrics enables internal pass instrumentation for benchmarks.
 // It is intentionally unexported so it does not add a public metrics API.
@@ -172,12 +188,31 @@ func NewClient(options ...Option) *Client {
 	if cfg.priorityAging < 0 {
 		cfg.priorityAging = 0
 	}
-	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, maxQuotaCost: maxQuotaCost, priorityAging: cfg.priorityAging, finished: make(chan struct{}, cfg.maxInFlight), metrics: cfg.metrics}
+	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, maxQuotaCost: maxQuotaCost, priorityAging: cfg.priorityAging, finished: make(chan struct{}, cfg.maxInFlight), metrics: cfg.metrics, onAdmit: cfg.onAdmit, cooldownChanged: make(chan struct{}, 1)}
 	if c.http == nil {
 		c.http = http.DefaultClient
 	}
 	go c.schedule(limits, buckets)
 	return c
+}
+
+// QueueLen returns the current number of requests waiting for admission.
+func (c *Client) QueueLen() int { return len(c.queuedSlots) }
+
+// Pause extends the client-wide cooldown by d from now.
+func (c *Client) Pause(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	c.lifecycleMu.Lock()
+	if !c.closing {
+		c.setCooldown(time.Now().Add(d))
+	}
+	c.lifecycleMu.Unlock()
+	select {
+	case c.cooldownChanged <- struct{}{}:
+	default:
+	}
 }
 
 // RequestOption configures an individual request.
@@ -334,6 +369,10 @@ func (c *Client) setCooldown(until time.Time) {
 		c.cooldown = until
 	}
 	c.cooldownMu.Unlock()
+	select {
+	case c.cooldownChanged <- struct{}{}:
+	default:
+	}
 }
 func (c *Client) cooldownUntil() time.Time {
 	c.cooldownMu.Lock()
