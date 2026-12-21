@@ -56,6 +56,8 @@ func (j *job) deliver(r result) {
 type usage struct {
 	limit  RateLimit
 	starts []time.Time
+	costs  []int
+	total  int
 }
 
 // schedule owns all queue and quota state. Request execution happens concurrently
@@ -110,10 +112,20 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 		for i := range windows {
 			windows[i].expire(now)
 		}
-		for len(queue) > 0 && inFlight < c.maxInFlight && !now.Before(cooldown) && allowed(windows) && bucketsAllowed(buckets, now) {
-			j := queue[0]
+		for len(queue) > 0 && inFlight < c.maxInFlight && !now.Before(cooldown) {
+			idx := -1
+			for i, candidate := range queue {
+				if allowedCost(windows, candidate.hints.EstimatedCost) && bucketsAllowedCost(buckets, candidate.hints.EstimatedCost, now) {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				break
+			}
+			j := queue[idx]
 			if j.ctx.Err() != nil {
-				queue = queue[1:]
+				queue = append(queue[:idx], queue[idx+1:]...)
 				j.deliver(result{err: j.ctx.Err()})
 				<-c.queuedSlots
 				continue
@@ -123,11 +135,13 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 				c.lifecycleMu.Unlock()
 				break
 			}
-			queue = queue[1:]
+			queue = append(queue[:idx], queue[idx+1:]...)
 			for i := range windows {
 				windows[i].starts = append(windows[i].starts, now)
+				windows[i].costs = append(windows[i].costs, j.hints.EstimatedCost)
+				windows[i].total += j.hints.EstimatedCost
 			}
-			consumeBuckets(buckets, now)
+			consumeBucketsCost(buckets, now, j.hints.EstimatedCost)
 			<-c.queuedSlots
 			inFlight++
 			go func(j *job) {
@@ -160,7 +174,7 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 		}
 		tick = nil
 		if len(queue) > 0 {
-			if wait, ok := admissionWait(windows, buckets, c.cooldownUntil(), time.Now()); ok {
+			if wait, ok := queueAdmissionWait(queue, windows, buckets, c.cooldownUntil(), time.Now()); ok {
 				timer = time.NewTimer(wait)
 				tick = timer.C
 			}
@@ -201,18 +215,24 @@ func (b *bucketState) refill(now time.Time) {
 	}
 }
 func bucketsAllowed(bs []bucketState, now time.Time) bool {
+	return bucketsAllowedCost(bs, 1, now)
+}
+func bucketsAllowedCost(bs []bucketState, cost int, now time.Time) bool {
 	for i := range bs {
 		bs[i].refill(now)
-		if bs[i].tokens < 1 {
+		if bs[i].tokens < float64(cost) {
 			return false
 		}
 	}
 	return true
 }
 func consumeBuckets(bs []bucketState, now time.Time) {
+	consumeBucketsCost(bs, now, 1)
+}
+func consumeBucketsCost(bs []bucketState, now time.Time, cost int) {
 	for i := range bs {
 		bs[i].refill(now)
-		bs[i].tokens--
+		bs[i].tokens -= float64(cost)
 	}
 }
 func admissionWait(ws []usage, bs []bucketState, cooldown, now time.Time) (time.Duration, bool) {
@@ -295,27 +315,100 @@ func (u *usage) expire(now time.Time) {
 	cutoff := now.Add(-u.limit.Window)
 	i := 0
 	for i < len(u.starts) && !u.starts[i].After(cutoff) {
+		cost := 1
+		if i < len(u.costs) {
+			cost = u.costs[i]
+		}
+		u.total -= cost
 		i++
 	}
 	if i > 0 {
 		u.starts = append(u.starts[:0], u.starts[i:]...)
+		u.costs = append(u.costs[:0], u.costs[i:]...)
 	}
 }
 
 func allowed(windows []usage) bool {
+	return allowedCost(windows, 1)
+}
+func allowedCost(windows []usage, cost int) bool {
 	for _, u := range windows {
-		if len(u.starts) >= u.limit.Limit {
+		total := u.total
+		if len(u.costs) == 0 {
+			total = len(u.starts)
+		}
+		if total+cost > u.limit.Limit {
 			return false
 		}
 	}
 	return true
 }
 
+func queueAdmissionWait(queue []*job, ws []usage, bs []bucketState, cooldown, now time.Time) (time.Duration, bool) {
+	if cooldown.After(now) {
+		return cooldown.Sub(now), true
+	}
+	var best time.Duration
+	found := false
+	for _, j := range queue {
+		wait, blocked := admissionWaitCost(ws, bs, j.hints.EstimatedCost, now)
+		if !blocked {
+			return 0, false
+		}
+		if !found || wait < best {
+			best, found = wait, true
+		}
+	}
+	return best, found
+}
+func admissionWaitCost(ws []usage, bs []bucketState, cost int, now time.Time) (time.Duration, bool) {
+	var wait time.Duration
+	blocked := false
+	for _, u := range ws {
+		total := u.total
+		if len(u.costs) == 0 {
+			total = len(u.starts)
+		}
+		if total+cost > u.limit.Limit {
+			needed := total + cost - u.limit.Limit
+			released := 0
+			for i, s := range u.starts {
+				entryCost := 1
+				if i < len(u.costs) {
+					entryCost = u.costs[i]
+				}
+				released += entryCost
+				if released >= needed {
+					d := s.Add(u.limit.Window).Sub(now)
+					if !blocked || d > wait {
+						wait, blocked = d, true
+					}
+					break
+				}
+			}
+		}
+	}
+	for i := range bs {
+		bs[i].refill(now)
+		if bs[i].tokens < float64(cost) {
+			d := time.Duration((float64(cost) - bs[i].tokens) * bs[i].config.Period.Seconds() / float64(bs[i].config.Refill) * float64(time.Second))
+			if !blocked || d > wait {
+				wait, blocked = d, true
+			}
+		}
+	}
+	return wait, blocked
+}
+
 func waitDuration(windows []usage, now time.Time) (time.Duration, bool) {
 	var wait time.Duration
 	blocked := false
 	for _, u := range windows {
-		if len(u.starts) < u.limit.Limit {
+		total := u.total
+		if len(u.costs) == 0 {
+			total = len(u.starts)
+		}
+		if total < u.limit.Limit {
 			continue
 		}
 		d := u.starts[0].Add(u.limit.Window).Sub(now)

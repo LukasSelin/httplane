@@ -15,6 +15,8 @@ var ErrClientClosed = errors.New("httplane: client is closed")
 
 // ErrQueueFull is returned when the configured queued-request limit is reached.
 var ErrQueueFull = errors.New("httplane: request queue is full")
+var ErrInvalidQuotaCost = errors.New("httplane: estimated quota cost cannot be negative")
+var ErrQuotaCostExceedsLimit = errors.New("httplane: estimated quota cost exceeds a configured limit")
 
 const defaultMaxQueuedRequests = 128
 const defaultMaxInFlightRequests = 16
@@ -39,18 +41,19 @@ type TokenBucket struct {
 // A Client is safe for concurrent use. Close stops accepting queued work; requests
 // already executing are allowed to finish.
 type Client struct {
-	http        *http.Client
-	requests    chan *job
-	done        chan struct{}
-	closeOnce   sync.Once
-	closeSignal chan struct{}
-	lifecycleMu sync.Mutex
-	closing     bool
-	queuedSlots chan struct{}
-	maxInFlight int
-	cooldownMu  sync.Mutex
-	cooldown    time.Time
-	finished    chan struct{}
+	http         *http.Client
+	requests     chan *job
+	done         chan struct{}
+	closeOnce    sync.Once
+	closeSignal  chan struct{}
+	lifecycleMu  sync.Mutex
+	closing      bool
+	queuedSlots  chan struct{}
+	maxInFlight  int
+	maxQuotaCost int
+	cooldownMu   sync.Mutex
+	cooldown     time.Time
+	finished     chan struct{}
 }
 
 // Option configures a Client.
@@ -110,15 +113,26 @@ func NewClient(options ...Option) *Client {
 	if cfg.maxInFlight < 1 {
 		cfg.maxInFlight = defaultMaxInFlightRequests
 	}
-	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, finished: make(chan struct{}, cfg.maxInFlight)}
-	if c.http == nil {
-		c.http = http.DefaultClient
-	}
 	buckets := make([]TokenBucket, 0, len(cfg.buckets))
 	for _, b := range cfg.buckets {
 		if b.Capacity > 0 && b.Refill > 0 && b.Period > 0 {
 			buckets = append(buckets, b)
 		}
+	}
+	maxQuotaCost := 0
+	for _, l := range limits {
+		if maxQuotaCost == 0 || l.Limit < maxQuotaCost {
+			maxQuotaCost = l.Limit
+		}
+	}
+	for _, b := range buckets {
+		if maxQuotaCost == 0 || b.Capacity < maxQuotaCost {
+			maxQuotaCost = b.Capacity
+		}
+	}
+	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, maxQuotaCost: maxQuotaCost, finished: make(chan struct{}, cfg.maxInFlight)}
+	if c.http == nil {
+		c.http = http.DefaultClient
 	}
 	go c.schedule(limits, buckets)
 	return c
@@ -164,22 +178,26 @@ func WithPriority(p Priority) RequestOption {
 	return func(cfg *requestConfig) { cfg.hints.Priority = p }
 }
 
-// WithCategory labels a request for caller-side policy and observability.
+// WithCategory records caller-supplied metadata. It does not affect scheduling
+// or quota accounting.
 func WithCategory(category string) RequestOption {
 	return func(cfg *requestConfig) { cfg.hints.Category = category }
 }
 
-// WithEstimatedQuotaCost records the estimated quota cost (defaults to one).
+// WithEstimatedQuotaCost sets quota units consumed from every configured limit.
+// Zero (including an omitted option) means one; negative values make Do return
+// ErrInvalidQuotaCost. Costs above a configured limit are rejected by Do.
 func WithEstimatedQuotaCost(cost int) RequestOption {
 	return func(cfg *requestConfig) { cfg.hints.EstimatedCost = cost }
 }
 
-// WithCacheKey records the cache key associated with a request.
+// WithCacheKey records metadata only. It does not cache, deduplicate, or share responses.
 func WithCacheKey(key string) RequestOption {
 	return func(cfg *requestConfig) { cfg.hints.CacheKey = key }
 }
 
-// WithRetryPolicy records caller-managed retry intent. Requests are never replayed automatically.
+// WithRetryPolicy records caller-managed retry intent. It does not change Do:
+// requests are never replayed automatically and Backoff/MaxAttempts are not applied.
 func WithRetryPolicy(policy RetryPolicy) RequestOption {
 	return func(cfg *requestConfig) { cfg.hints.RetryPolicy = policy }
 }
@@ -213,6 +231,15 @@ func (c *Client) Do(ctx context.Context, req *http.Request, options ...RequestOp
 		if option != nil {
 			option(&cfg)
 		}
+	}
+	if cfg.hints.EstimatedCost < 0 {
+		return nil, ErrInvalidQuotaCost
+	}
+	if cfg.hints.EstimatedCost == 0 {
+		cfg.hints.EstimatedCost = 1
+	}
+	if c.maxQuotaCost > 0 && cfg.hints.EstimatedCost > c.maxQuotaCost {
+		return nil, ErrQuotaCostExceedsLimit
 	}
 	j := &job{ctx: ctx, req: req, hints: cfg.hints, result: make(chan result, 1)}
 	select {
