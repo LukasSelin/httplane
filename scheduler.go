@@ -324,7 +324,11 @@ func (u *usage) expire(now time.Time) {
 	}
 	if i > 0 {
 		u.starts = append(u.starts[:0], u.starts[i:]...)
-		u.costs = append(u.costs[:0], u.costs[i:]...)
+		costsExpired := i
+		if costsExpired > len(u.costs) {
+			costsExpired = len(u.costs)
+		}
+		u.costs = append(u.costs[:0], u.costs[costsExpired:]...)
 	}
 }
 
