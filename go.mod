@@ -1,3 +1,3 @@
-module quotaflow
+module httplane
 
 go 1.22

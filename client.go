@@ -1,4 +1,4 @@
-package quotaflow
+package httplane
 
 import (
 	"context"
@@ -87,10 +87,10 @@ func WithPriority(priority Priority) RequestOption {
 // work or interrupt the underlying HTTP request.
 func (c *Client) Do(ctx context.Context, req *http.Request, options ...RequestOption) (*http.Response, error) {
 	if req == nil {
-		return nil, errors.New("quotaflow: nil request")
+		return nil, errors.New("httplane: nil request")
 	}
 	if ctx == nil {
-		return nil, errors.New("quotaflow: nil context")
+		return nil, errors.New("httplane: nil context")
 	}
 	cfg := requestConfig{priority: PriorityNormal}
 	for _, option := range options {
@@ -101,7 +101,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request, options ...RequestOp
 	j := &job{ctx: ctx, req: req, priority: cfg.priority, result: make(chan result, 1)}
 	select {
 	case <-c.done:
-		return nil, errors.New("quotaflow: client is closed")
+		return nil, errors.New("httplane: client is closed")
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case c.requests <- j:
@@ -116,7 +116,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request, options ...RequestOp
 		case r := <-j.result:
 			return r.response, r.err
 		default:
-			return nil, errors.New("quotaflow: client is closed")
+			return nil, errors.New("httplane: client is closed")
 		}
 	}
 }
