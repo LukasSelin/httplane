@@ -2,6 +2,7 @@ package httplane
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"sort"
@@ -114,6 +115,12 @@ func (c *Client) schedule(limits []RateLimit) {
 					req = req.Clone(j.ctx)
 				}
 				resp, err := c.http.Do(req)
+				if err != nil && resp != nil {
+					if closeErr := resp.Body.Close(); closeErr != nil {
+						err = errors.Join(err, closeErr)
+					}
+					resp = nil
+				}
 				j.deliver(result{resp, err})
 				c.finished <- struct{}{}
 			}(j)

@@ -1,0 +1,38 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - contextcheck
+    - copyloopvar
+    - durationcheck
+    - errcheck
+    - errname
+    - errorlint
+    - funlen
+    - gocognit
+    - gocritic
+    - godot
+    - govet
+    - ineffassign
+    - intrange
+    - makezero
+    - mirror
+    - misspell
+    - nilerr
+    - nilnil
+    - noctx
+    - predeclared
+    - prealloc
+    - perfsprint
+    - revive
+    - staticcheck
+    - unused
+    - unconvert
+    - usestdlibvars
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

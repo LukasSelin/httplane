@@ -2,6 +2,7 @@ package httplane
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -29,15 +30,34 @@ func TestDoValidatesInputs(t *testing.T) {
 	client := NewClient()
 	defer client.Close()
 
-	if _, err := client.Do(context.Background(), nil); err == nil {
+	if resp, err := client.Do(context.Background(), nil); err == nil {
+		if resp != nil {
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				t.Errorf("close response body: %v", closeErr)
+			}
+		}
 		t.Fatal("Do(nil request) returned no error")
+	} else if resp != nil {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("close response body: %v", closeErr)
+		}
 	}
-	req, err := http.NewRequest(http.MethodGet, "http://example.test", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Do(nil, req); err == nil {
+	var nilContext context.Context
+	if resp, err := client.Do(nilContext, req); err == nil {
+		if resp != nil {
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				t.Errorf("close response body: %v", closeErr)
+			}
+		}
 		t.Fatal("Do(nil context) returned no error")
+	} else if resp != nil {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("close response body: %v", closeErr)
+		}
 	}
 }
 
@@ -53,7 +73,7 @@ func TestDoExecutesRequestWithConfiguredHTTPClient(t *testing.T) {
 	client := NewClient(WithHTTPClient(httpClient))
 	defer client.Close()
 
-	req, err := http.NewRequest(http.MethodGet, "http://example.test", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +81,11 @@ func TestDoExecutesRequestWithConfiguredHTTPClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			t.Errorf("close response body: %v", err)
+		}
+	}()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatal(err)
@@ -85,12 +109,21 @@ func TestDoReturnsRequestContextError(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	req, err := http.NewRequest(http.MethodGet, "http://example.test", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Do(ctx, req); err != context.Canceled {
+	if resp, err := client.Do(ctx, req); !errors.Is(err, context.Canceled) {
+		if resp != nil {
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				t.Errorf("close response body: %v", closeErr)
+			}
+		}
 		t.Fatalf("Do error = %v, want %v", err, context.Canceled)
+	} else if resp != nil {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("close response body: %v", closeErr)
+		}
 	}
 }
 
@@ -99,12 +132,21 @@ func TestCloseRejectsFurtherRequests(t *testing.T) {
 	client.Close()
 	client.Close()
 
-	req, err := http.NewRequest(http.MethodGet, "http://example.test", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Do(context.Background(), req); err == nil {
+	if resp, err := client.Do(context.Background(), req); err == nil {
+		if resp != nil {
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				t.Errorf("close response body: %v", closeErr)
+			}
+		}
 		t.Fatal("Do after Close returned no error")
+	} else if resp != nil {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("close response body: %v", closeErr)
+		}
 	}
 }
 
@@ -117,18 +159,19 @@ func TestCloseDoesNotInterruptInFlightRequest(t *testing.T) {
 		return responseFor(req, "finished"), nil
 	})}))
 
-	req, err := http.NewRequest(http.MethodGet, "http://example.test", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	type doResult struct {
-		resp *http.Response
-		err  error
-	}
-	done := make(chan doResult, 1)
+	done := make(chan error, 1)
 	go func() {
 		resp, err := client.Do(context.Background(), req)
-		done <- doResult{resp: resp, err: err}
+		if resp != nil {
+			if closeErr := resp.Body.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}
+		done <- err
 	}()
 
 	select {
@@ -143,10 +186,9 @@ func TestCloseDoesNotInterruptInFlightRequest(t *testing.T) {
 
 	select {
 	case result := <-done:
-		if result.err != nil {
-			t.Fatalf("Do error = %v, want nil", result.err)
+		if result != nil {
+			t.Fatalf("Do error = %v, want nil", result)
 		}
-		result.resp.Body.Close()
 	case <-time.After(time.Second):
 		t.Fatal("in-flight request did not finish after release")
 	}
@@ -164,7 +206,7 @@ func TestRateLimitDelaysSecondRequest(t *testing.T) {
 	defer client.Close()
 
 	makeRequest := func() {
-		req, err := http.NewRequest(http.MethodGet, "http://example.test", nil)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -173,7 +215,9 @@ func TestRateLimitDelaysSecondRequest(t *testing.T) {
 			t.Errorf("Do error = %v", err)
 			return
 		}
-		resp.Body.Close()
+		if err := resp.Body.Close(); err != nil {
+			t.Errorf("close response body: %v", err)
+		}
 	}
 	makeRequest()
 	firstStart := <-starts

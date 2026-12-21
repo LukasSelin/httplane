@@ -12,6 +12,10 @@
 # Output of the go coverage tool
 *.out
 
+# Codex-local Go build and linter caches
+.codex-go-cache/
+.codex-golangci-cache/
+
 # Go workspace file
 go.work.sum
 

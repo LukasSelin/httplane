@@ -1,3 +1,4 @@
+// Package httplane provides a quota-aware scheduler for HTTP requests.
 package httplane
 
 import (
@@ -106,10 +107,15 @@ type ScheduleHints struct {
 	Deadline         time.Time
 }
 
+// WithValue sets the caller-provided scheduling value. Larger values are more important.
 func WithValue(v float64) RequestOption { return func(cfg *requestConfig) { cfg.hints.Value = v } }
+
+// WithExpectedDuration sets the expected request duration used for scheduling.
 func WithExpectedDuration(d time.Duration) RequestOption {
 	return func(cfg *requestConfig) { cfg.hints.ExpectedDuration = d }
 }
+
+// WithDeadline sets the time by which the response is expected to be ready.
 func WithDeadline(t time.Time) RequestOption {
 	return func(cfg *requestConfig) { cfg.hints.Deadline = t }
 }
