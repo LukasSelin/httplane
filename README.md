@@ -4,7 +4,7 @@
 
 httplane helps Go applications coordinate HTTP requests from multiple workers while respecting external API rate limits.
 
-Instead of letting every worker manage its own rate limits, workers submit requests to a shared scheduler. The scheduler controls when requests are executed, which requests get priority, and how available quota is used.
+Instead of letting every worker manage its own rate limits, workers submit requests to a shared scheduler. The scheduler controls when requests start and applies configured rolling-window limits.
 
 ## Why?
 
@@ -13,11 +13,8 @@ When multiple workers interact with the same API, they can easily exceed its req
 httplane provides a central place to:
 
 - Enforce multiple rate limits simultaneously.
-- Prioritize important requests over background work.
+- Order queued requests using caller-provided scheduling hints.
 - Coordinate workers using Go channels.
-- Avoid unnecessary requests through caching and deduplication.
-- Handle rate-limit responses and retries.
-- Track request and quota usage.
 
 ## How it works
 
@@ -25,36 +22,55 @@ httplane provides a central place to:
  Worker 1 ──┐
  Worker 2 ──┼──> Scheduler ──> Rate Limiter ──> HTTP Client ──> API
  Worker 3 ──┘        |
-                     ├── Priority Queue
-                     ├── Quota Manager
-                     └── Response Handling
+                     ├── Ordered Queue
+                     └── Rolling-Window Limits
 ```
 
-A single scheduler instance owns the quota state shared by its workers. Workers communicate with it through channels and receive their results when requests complete.
+A single scheduler instance owns rolling-window usage state shared by its workers. Requests are ordered by deadline and expected duration, then caller-provided value, with submission order breaking ties. Once a request start is admitted, the underlying HTTP request runs concurrently.
 
 ## Features
 
 - **Multi-dimensional limits:** Support per-second, per-minute, hourly, and other quota windows.
-- **Priority scheduling:** Execute critical requests before less important work.
+- **Scheduling hints:** Order requests by deadline, expected duration, and caller-provided value.
 - **Worker coordination:** Multiple goroutines share one scheduler.
-- **Quota budgets:** Reserve capacity for important operations.
-- **Rate-limit awareness:** Respect HTTP 429 responses and `Retry-After`.
-- **Retries and backoff:** Handle transient failures with configurable policies.
-- **Caching and deduplication:** Reduce unnecessary API calls.
+- **Rolling-window limits:** Apply multiple configured request-start limits.
+- **Bounded work:** Queue up to 128 waiting requests and run up to 16 HTTP requests concurrently by default. Configure these limits with `WithMaxQueuedRequests` and `WithMaxInFlightRequests`. `Do` returns `ErrQueueFull` when the waiting queue is full.
+- **Shutdown behavior:** After `Close`, new requests and queued requests rejected during shutdown return `ErrClientClosed`. Requests already in flight are allowed to finish.
 - **Context support:** Cancel queued requests and stop waiting when contexts expire.
-- **Observability:** Inspect queue state, request counts, and quota usage.
 
 ## Example
 
 ```go
-client := httplane.NewClient(
-    httplane.WithRateLimit("second", 10, time.Second),
-    httplane.WithRateLimit("minute", 100, time.Minute),
+package main
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"httplane"
 )
 
-resp, err := client.Do(ctx, req,
-    httplane.WithPriority(httplane.PriorityHigh),
-)
+func main() {
+ client := httplane.NewClient(
+  httplane.WithRateLimit("second", 10, time.Second),
+  httplane.WithRateLimit("minute", 100, time.Minute),
+  httplane.WithMaxQueuedRequests(128),
+  httplane.WithMaxInFlightRequests(16),
+ )
+ defer client.Close()
+
+ req, _ := http.NewRequest(http.MethodGet, "https://api.example.com/resource", nil)
+ resp, err := client.Do(context.Background(), req,
+  httplane.WithValue(1),
+  httplane.WithExpectedDuration(200*time.Millisecond),
+  httplane.WithDeadline(time.Now().Add(time.Second)),
+ )
+ if err != nil {
+  return
+ }
+ defer resp.Body.Close()
+}
 ```
 
 Multiple workers can safely use the same client and scheduler.
