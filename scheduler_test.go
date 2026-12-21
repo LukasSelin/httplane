@@ -54,3 +54,30 @@ func TestBeforeSchedulingOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestPriorityAgingIntervals(t *testing.T) {
+	now := time.Unix(100, 0)
+	background := &job{hints: ScheduleHints{Priority: PriorityBackground}, enqueuedAt: now.Add(-time.Hour), sequence: 1}
+	normal := &job{hints: ScheduleHints{Priority: PriorityNormal}, enqueuedAt: now, sequence: 2}
+	if !beforeAt(normal, background, now, 0) {
+		t.Fatal("aging disabled: background request should remain below normal")
+	}
+	background.enqueuedAt = now.Add(-10*time.Minute + time.Second)
+	if !beforeAt(normal, background, now, 5*time.Minute) {
+		t.Fatal("custom interval: background request should be below normal before two intervals")
+	}
+	background.enqueuedAt = now.Add(-10*time.Minute - time.Nanosecond)
+	if !beforeAt(background, normal, now, 5*time.Minute) {
+		t.Fatal("custom interval: background request should rise above normal at two intervals")
+	}
+	background.enqueuedAt = now.Add(-time.Hour)
+	if !beforeAt(normal, background, now, 0) {
+		t.Fatal("disabled aging should remain disabled regardless of wait")
+	}
+
+	a := &job{hints: ScheduleHints{Priority: PriorityBackground}, sequence: 1}
+	b := &job{hints: ScheduleHints{Priority: PriorityBackground}, sequence: 2}
+	if !beforeAt(a, b, now, 0) {
+		t.Fatal("equal priorities, deadlines, and values should retain submission order")
+	}
+}

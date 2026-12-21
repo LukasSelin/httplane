@@ -193,7 +193,7 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 		now := time.Now()
 		// Submission sequence is the final tie-breaker, so every production job
 		// has a deterministic position without the extra work of a stable sort.
-		sort.Slice(queue, func(i, j int) bool { return beforeAt(queue[i], queue[j], now) })
+		sort.Slice(queue, func(i, j int) bool { return beforeAt(queue[i], queue[j], now, c.priorityAging) })
 
 		cooldown := c.cooldownUntil()
 		for i := range windows {
@@ -407,18 +407,18 @@ func retryAfter(value string, now time.Time) (time.Time, bool) {
 }
 
 func before(a, b *job) bool {
-	return beforeAt(a, b, time.Time{})
+	return beforeAt(a, b, time.Time{}, 0)
 }
 
-func beforeAt(a, b *job, now time.Time) bool {
+func beforeAt(a, b *job, now time.Time, aging time.Duration) bool {
 	pa, pb := int(a.hints.Priority), int(b.hints.Priority)
 	if !now.IsZero() {
-		// Promote one priority level every 30 seconds in queue to prevent starvation.
-		if !a.enqueuedAt.IsZero() {
-			pa += int(now.Sub(a.enqueuedAt) / (30 * time.Second))
+		// Promote one priority level per configured interval in queue.
+		if aging > 0 && !a.enqueuedAt.IsZero() {
+			pa += int(now.Sub(a.enqueuedAt) / aging)
 		}
-		if !b.enqueuedAt.IsZero() {
-			pb += int(now.Sub(b.enqueuedAt) / (30 * time.Second))
+		if aging > 0 && !b.enqueuedAt.IsZero() {
+			pb += int(now.Sub(b.enqueuedAt) / aging)
 		}
 	}
 	if pa != pb {

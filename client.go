@@ -51,32 +51,35 @@ type BurstPool struct {
 // A Client is safe for concurrent use. Close stops accepting queued work; requests
 // already executing are allowed to finish.
 type Client struct {
-	http         *http.Client
-	requests     chan *job
-	done         chan struct{}
-	closeOnce    sync.Once
-	closeSignal  chan struct{}
-	lifecycleMu  sync.Mutex
-	closing      bool
-	queuedSlots  chan struct{}
-	maxInFlight  int
-	maxQuotaCost int
-	cooldownMu   sync.Mutex
-	cooldown     time.Time
-	finished     chan struct{}
-	metrics      *schedulerMetrics
+	http          *http.Client
+	requests      chan *job
+	done          chan struct{}
+	closeOnce     sync.Once
+	closeSignal   chan struct{}
+	lifecycleMu   sync.Mutex
+	closing       bool
+	queuedSlots   chan struct{}
+	maxInFlight   int
+	maxQuotaCost  int
+	priorityAging time.Duration
+	cooldownMu    sync.Mutex
+	cooldown      time.Time
+	finished      chan struct{}
+	metrics       *schedulerMetrics
 }
 
 // Option configures a Client.
 type Option func(*clientConfig)
 
 type clientConfig struct {
-	http        *http.Client
-	limits      []RateLimit
-	buckets     []TokenBucket
-	maxQueued   int
-	maxInFlight int
-	metrics     *schedulerMetrics
+	http             *http.Client
+	limits           []RateLimit
+	buckets          []TokenBucket
+	maxQueued        int
+	maxInFlight      int
+	priorityAging    time.Duration
+	priorityAgingSet bool
+	metrics          *schedulerMetrics
 }
 
 // withSchedulerMetrics enables internal pass instrumentation for benchmarks.
@@ -95,6 +98,14 @@ func WithTokenBucket(name string, bucket TokenBucket) Option {
 
 // WithHTTPClient sets the underlying HTTP client. A nil value uses http.DefaultClient.
 func WithHTTPClient(c *http.Client) Option { return func(cfg *clientConfig) { cfg.http = c } }
+
+// WithPriorityAging sets how often a queued request gains one priority level.
+// The default is 30 seconds. Zero or a negative interval disables aging; with
+// aging disabled, low-priority requests may wait indefinitely while higher-
+// priority work keeps arriving. Context cancellation still ends a wait.
+func WithPriorityAging(interval time.Duration) Option {
+	return func(cfg *clientConfig) { cfg.priorityAging, cfg.priorityAgingSet = interval, true }
+}
 
 // WithMaxQueuedRequests bounds queued requests, including jobs waiting on a
 // rate limit or an in-flight slot. Values less than one use the default of 128.
@@ -155,7 +166,13 @@ func NewClient(options ...Option) *Client {
 			maxQuotaCost = capacity
 		}
 	}
-	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, maxQuotaCost: maxQuotaCost, finished: make(chan struct{}, cfg.maxInFlight), metrics: cfg.metrics}
+	if !cfg.priorityAgingSet {
+		cfg.priorityAging = 30 * time.Second
+	}
+	if cfg.priorityAging < 0 {
+		cfg.priorityAging = 0
+	}
+	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, maxQuotaCost: maxQuotaCost, priorityAging: cfg.priorityAging, finished: make(chan struct{}, cfg.maxInFlight), metrics: cfg.metrics}
 	if c.http == nil {
 		c.http = http.DefaultClient
 	}
