@@ -128,13 +128,60 @@ func NewClient(options ...Option) *Client {
 type RequestOption func(*requestConfig)
 type requestConfig struct{ hints ScheduleHints }
 
+// Priority is the scheduling class of a request. Higher priorities are admitted first.
+type Priority uint8
+
+const (
+	PriorityBackground Priority = iota
+	PriorityLow
+	PriorityNormal
+	PriorityHigh
+	PriorityCritical
+)
+
+// RetryPolicy describes caller-managed retry intent; Client does not replay requests.
+type RetryPolicy struct {
+	MaxAttempts int
+	Backoff     time.Duration
+}
+
 // ScheduleHints describe a request's importance and expected completion timing.
 // Value is an arbitrary caller-defined score; larger values are more important.
 // Deadline means the response should be ready by that time.
 type ScheduleHints struct {
+	Priority         Priority
+	Category         string
+	EstimatedCost    int
+	CacheKey         string
+	RetryPolicy      RetryPolicy
 	Value            float64
 	ExpectedDuration time.Duration
 	Deadline         time.Time
+}
+
+// WithPriority sets the request priority.
+func WithPriority(p Priority) RequestOption {
+	return func(cfg *requestConfig) { cfg.hints.Priority = p }
+}
+
+// WithCategory labels a request for caller-side policy and observability.
+func WithCategory(category string) RequestOption {
+	return func(cfg *requestConfig) { cfg.hints.Category = category }
+}
+
+// WithEstimatedQuotaCost records the estimated quota cost (defaults to one).
+func WithEstimatedQuotaCost(cost int) RequestOption {
+	return func(cfg *requestConfig) { cfg.hints.EstimatedCost = cost }
+}
+
+// WithCacheKey records the cache key associated with a request.
+func WithCacheKey(key string) RequestOption {
+	return func(cfg *requestConfig) { cfg.hints.CacheKey = key }
+}
+
+// WithRetryPolicy records caller-managed retry intent. Requests are never replayed automatically.
+func WithRetryPolicy(policy RetryPolicy) RequestOption {
+	return func(cfg *requestConfig) { cfg.hints.RetryPolicy = policy }
 }
 
 // WithValue sets the caller-provided scheduling value. Larger values are more important.

@@ -15,13 +15,14 @@ type result struct {
 	err      error
 }
 type job struct {
-	ctx       context.Context
-	req       *http.Request
-	hints     ScheduleHints
-	sequence  uint64
-	result    chan result
-	mu        sync.Mutex
-	abandoned bool
+	ctx        context.Context
+	req        *http.Request
+	hints      ScheduleHints
+	sequence   uint64
+	enqueuedAt time.Time
+	result     chan result
+	mu         sync.Mutex
+	abandoned  bool
 }
 
 func (j *job) abandon() {
@@ -102,9 +103,9 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 			}
 		}
 		queue = kept
-		sort.SliceStable(queue, func(i, j int) bool { return before(queue[i], queue[j]) })
-
 		now := time.Now()
+		sort.SliceStable(queue, func(i, j int) bool { return beforeAt(queue[i], queue[j], now) })
+
 		cooldown := c.cooldownUntil()
 		for i := range windows {
 			windows[i].expire(now)
@@ -169,6 +170,7 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 		case j := <-c.requests:
 			sequence++
 			j.sequence = sequence
+			j.enqueuedAt = time.Now()
 			queue = append(queue, j)
 		case <-tick:
 		case <-c.finished:
@@ -251,6 +253,23 @@ func retryAfter(value string, now time.Time) (time.Time, bool) {
 }
 
 func before(a, b *job) bool {
+	return beforeAt(a, b, time.Time{})
+}
+
+func beforeAt(a, b *job, now time.Time) bool {
+	pa, pb := int(a.hints.Priority), int(b.hints.Priority)
+	if !now.IsZero() {
+		// Promote one priority level every 30 seconds in queue to prevent starvation.
+		if !a.enqueuedAt.IsZero() {
+			pa += int(now.Sub(a.enqueuedAt) / (30 * time.Second))
+		}
+		if !b.enqueuedAt.IsZero() {
+			pb += int(now.Sub(b.enqueuedAt) / (30 * time.Second))
+		}
+	}
+	if pa != pb {
+		return pa > pb
+	}
 	aDeadline, bDeadline := !a.hints.Deadline.IsZero(), !b.hints.Deadline.IsZero()
 	if aDeadline != bDeadline {
 		return aDeadline
