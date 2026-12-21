@@ -9,10 +9,12 @@ import (
 	"time"
 )
 
-var (
-	ErrClientClosed = errors.New("httplane: client is closed")
-	ErrQueueFull    = errors.New("httplane: request queue is full")
-)
+// ErrClientClosed is returned when a request is submitted after shutdown or
+// when shutdown rejects a queued request.
+var ErrClientClosed = errors.New("httplane: client is closed")
+
+// ErrQueueFull is returned when the configured queued-request limit is reached.
+var ErrQueueFull = errors.New("httplane: request queue is full")
 
 const defaultMaxQueuedRequests = 128
 const defaultMaxInFlightRequests = 16
@@ -24,6 +26,15 @@ type RateLimit struct {
 	Window time.Duration
 }
 
+// TokenBucket permits Capacity requests initially and refills one token every
+// Period/Refill. Buckets start full. Refill must be positive and Period > 0.
+type TokenBucket struct {
+	Name     string
+	Capacity int
+	Refill   int
+	Period   time.Duration
+}
+
 // Client submits requests to a shared scheduler before sending them with HTTP.
 // A Client is safe for concurrent use. Close stops accepting queued work; requests
 // already executing are allowed to finish.
@@ -33,8 +44,12 @@ type Client struct {
 	done        chan struct{}
 	closeOnce   sync.Once
 	closeSignal chan struct{}
+	lifecycleMu sync.Mutex
+	closing     bool
 	queuedSlots chan struct{}
 	maxInFlight int
+	cooldownMu  sync.Mutex
+	cooldown    time.Time
 	finished    chan struct{}
 }
 
@@ -44,8 +59,17 @@ type Option func(*clientConfig)
 type clientConfig struct {
 	http        *http.Client
 	limits      []RateLimit
+	buckets     []TokenBucket
 	maxQueued   int
 	maxInFlight int
+}
+
+// WithTokenBucket adds a token-bucket limit. Invalid buckets are ignored.
+func WithTokenBucket(name string, bucket TokenBucket) Option {
+	return func(cfg *clientConfig) {
+		bucket.Name = name
+		cfg.buckets = append(cfg.buckets, bucket)
+	}
 }
 
 // WithHTTPClient sets the underlying HTTP client. A nil value uses http.DefaultClient.
@@ -90,7 +114,13 @@ func NewClient(options ...Option) *Client {
 	if c.http == nil {
 		c.http = http.DefaultClient
 	}
-	go c.schedule(limits)
+	buckets := make([]TokenBucket, 0, len(cfg.buckets))
+	for _, b := range cfg.buckets {
+		if b.Capacity > 0 && b.Refill > 0 && b.Period > 0 {
+			buckets = append(buckets, b)
+		}
+	}
+	go c.schedule(limits, buckets)
 	return c
 }
 
@@ -121,7 +151,9 @@ func WithDeadline(t time.Time) RequestOption {
 }
 
 // Do waits for its turn, then executes req. The request context can cancel queued
-// work or interrupt the underlying HTTP request.
+// work or interrupt the underlying HTTP request. The returned response retains
+// its status, headers, and body; callers must close resp.Body. A 429 with a valid
+// Retry-After header starts a client-wide cooldown for later scheduled requests.
 func (c *Client) Do(ctx context.Context, req *http.Request, options ...RequestOption) (*http.Response, error) {
 	if req == nil {
 		return nil, errors.New("httplane: nil request")
@@ -167,9 +199,28 @@ func (c *Client) Do(ctx context.Context, req *http.Request, options ...RequestOp
 // Close stops the scheduler and rejects queued requests. In-flight HTTP requests
 // continue, and their callers continue waiting for their result.
 func (c *Client) Close() {
-	c.closeOnce.Do(func() { close(c.closeSignal) })
+	c.closeOnce.Do(func() {
+		c.lifecycleMu.Lock()
+		c.closing = true
+		close(c.closeSignal)
+		c.lifecycleMu.Unlock()
+	})
 	<-c.done
 }
 
 // HTTPClient returns the underlying HTTP client for advanced transport setup.
+// Requests sent directly through it bypass scheduler limits and cooldowns.
 func (c *Client) HTTPClient() *http.Client { return c.http }
+
+func (c *Client) setCooldown(until time.Time) {
+	c.cooldownMu.Lock()
+	if until.After(c.cooldown) {
+		c.cooldown = until
+	}
+	c.cooldownMu.Unlock()
+}
+func (c *Client) cooldownUntil() time.Time {
+	c.cooldownMu.Lock()
+	defer c.cooldownMu.Unlock()
+	return c.cooldown
+}

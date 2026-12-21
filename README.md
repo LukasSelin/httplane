@@ -4,7 +4,7 @@
 
 httplane helps Go applications coordinate HTTP requests from multiple workers while respecting external API rate limits.
 
-Instead of letting every worker manage its own rate limits, workers submit requests to a shared scheduler. The scheduler controls when requests start and applies configured rolling-window limits.
+Instead of letting every worker manage its own rate limits, workers submit requests to a shared scheduler. The scheduler controls when requests start and applies configured rolling-window and token-bucket limits.
 
 ## Why?
 
@@ -26,7 +26,7 @@ httplane provides a central place to:
                      └── Rolling-Window Limits
 ```
 
-A single scheduler instance owns rolling-window usage state shared by its workers. Requests are ordered by deadline and expected duration, then caller-provided value, with submission order breaking ties. Once a request start is admitted, the underlying HTTP request runs concurrently.
+A single scheduler instance owns quota state shared by its workers. Requests are ordered by deadline and expected duration, then caller-provided value, with submission order breaking ties. Once a request start is admitted, the underlying HTTP request runs concurrently. `WithRateLimit` retains its rolling-window behavior. Token buckets start full and refill according to their configured capacity, refill count, and period. A valid `Retry-After` on a 429 applies a client-wide cooldown to subsequent requests.
 
 ## Features
 
@@ -55,6 +55,7 @@ func main() {
  client := httplane.NewClient(
   httplane.WithRateLimit("second", 10, time.Second),
   httplane.WithRateLimit("minute", 100, time.Minute),
+  httplane.WithTokenBucket("burst", httplane.TokenBucket{Capacity: 10, Refill: 10, Period: time.Second}),
   httplane.WithMaxQueuedRequests(128),
   httplane.WithMaxInFlightRequests(16),
  )
@@ -69,7 +70,7 @@ func main() {
  if err != nil {
   return
  }
- defer resp.Body.Close()
+ defer resp.Body.Close() // StatusCode and Header are available here, including on 429.
 }
 ```
 
