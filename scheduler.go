@@ -6,6 +6,8 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -247,7 +249,7 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 				req := j.req.WithContext(j.ctx)
 				resp, err := c.http.Do(req)
 				if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
-					if until, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+					if until, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now(), c.maxRetryAfter); ok {
 						c.setCooldown(until)
 					}
 				}
@@ -367,18 +369,43 @@ func consumeBucketsCost(bs []bucketState, now time.Time, cost int, priority Prio
 		}
 	}
 }
-func retryAfter(value string, now time.Time) (time.Time, bool) {
+
+// retryAfter reports when a Retry-After header value allows the next request.
+// It accepts only the two forms of RFC 9110 section 10.2.3: delay-seconds (one
+// or more ASCII digits) and an HTTP-date. Anything else, and a date that is not
+// after now, is ignored. A delay or date further away than maxDelay, which must
+// be positive, is clamped to now+maxDelay rather than ignored.
+func retryAfter(value string, now time.Time, maxDelay time.Duration) (time.Time, bool) {
+	value = strings.TrimSpace(value)
 	if value == "" {
 		return time.Time{}, false
 	}
-	if seconds, err := time.ParseDuration(value + "s"); err == nil && seconds >= 0 {
-		return now.Add(seconds), true
+	if isASCIIDigits(value) {
+		// ParseInt can fail only by overflowing here, which is over any cap.
+		// Comparing in whole seconds keeps the multiplication from overflowing.
+		seconds, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || seconds > int64(maxDelay/time.Second) {
+			return now.Add(maxDelay), true
+		}
+		return now.Add(time.Duration(seconds) * time.Second), true
 	}
 	t, err := http.ParseTime(value)
 	if err != nil || !t.After(now) {
 		return time.Time{}, false
 	}
+	if latest := now.Add(maxDelay); t.After(latest) {
+		return latest, true
+	}
 	return t, true
+}
+
+func isASCIIDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 func before(a, b *job) bool {

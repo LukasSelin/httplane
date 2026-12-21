@@ -303,6 +303,39 @@ func TestNewClientReportsEveryInvalidLimit(t *testing.T) {
 	}
 }
 
+func TestMaxRetryAfterConfiguration(t *testing.T) {
+	tests := []struct {
+		name    string
+		options []Option
+		want    time.Duration
+	}{
+		{name: "default", want: 5 * time.Minute},
+		{name: "configured", options: []Option{WithMaxRetryAfter(time.Hour)}, want: time.Hour},
+		{name: "zero uses the default", options: []Option{WithMaxRetryAfter(0)}, want: 5 * time.Minute},
+		{name: "negative uses the default", options: []Option{WithMaxRetryAfter(-time.Second)}, want: 5 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newTestClient(t, tt.options...)
+			defer client.Close()
+			if client.maxRetryAfter != tt.want {
+				t.Fatalf("maxRetryAfter = %v, want %v", client.maxRetryAfter, tt.want)
+			}
+		})
+	}
+}
+
+func TestPauseIsNotCappedByMaxRetryAfter(t *testing.T) {
+	client := newTestClient(t, WithMaxRetryAfter(time.Millisecond))
+	defer client.Close()
+
+	before := time.Now()
+	client.Pause(time.Hour)
+	if until := client.cooldownUntil(); until.Before(before.Add(time.Hour)) {
+		t.Fatalf("Pause(1h) set a cooldown of %v, want the full hour", until.Sub(before))
+	}
+}
+
 func TestNewClientCopiesBurstPool(t *testing.T) {
 	pool := &BurstPool{Capacity: 5, Refill: 1, Period: time.Second}
 	option := WithTokenBucket("api", TokenBucket{Capacity: 1, Refill: 1, Period: time.Second, Burst: pool})

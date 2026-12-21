@@ -26,6 +26,12 @@ var ErrQuotaCostExceedsLimit = errors.New("httplane: estimated quota cost exceed
 const defaultMaxQueuedRequests = 128
 const defaultMaxInFlightRequests = 16
 
+// defaultMaxRetryAfter caps the cooldown a Retry-After header can impose. It
+// covers common rate-limit windows while keeping one bad or hostile header
+// from stalling the whole client; a server that still wants more says so again
+// on the next 429.
+const defaultMaxRetryAfter = 5 * time.Minute
+
 // RateLimit permits Limit requests in each rolling Window.
 type RateLimit struct {
 	Name   string
@@ -67,6 +73,7 @@ type Client struct {
 	maxInFlight     int
 	maxQuotaCost    int
 	priorityAging   time.Duration
+	maxRetryAfter   time.Duration
 	cooldownMu      sync.Mutex
 	cooldown        time.Time
 	finished        chan struct{}
@@ -95,6 +102,7 @@ type clientConfig struct {
 	maxInFlight      int
 	priorityAging    time.Duration
 	priorityAgingSet bool
+	maxRetryAfter    time.Duration
 	metrics          *schedulerMetrics
 	onAdmit          func(Admission)
 }
@@ -133,6 +141,14 @@ func WithHTTPClient(c *http.Client) Option { return func(cfg *clientConfig) { cf
 // priority work keeps arriving. Context cancellation still ends a wait.
 func WithPriorityAging(interval time.Duration) Option {
 	return func(cfg *clientConfig) { cfg.priorityAging, cfg.priorityAgingSet = interval, true }
+}
+
+// WithMaxRetryAfter caps the client-wide cooldown that a Retry-After header on
+// a 429 response can impose. A delay or date further away than d is clamped to
+// d, not ignored. Zero or a negative duration uses the default of 5 minutes.
+// The cap does not apply to Pause.
+func WithMaxRetryAfter(d time.Duration) Option {
+	return func(cfg *clientConfig) { cfg.maxRetryAfter = d }
 }
 
 // WithMaxQueuedRequests bounds queued requests, including jobs waiting on a
@@ -222,7 +238,10 @@ func NewClient(options ...Option) (*Client, error) {
 	if cfg.priorityAging < 0 {
 		cfg.priorityAging = 0
 	}
-	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, maxQuotaCost: maxQuotaCost, priorityAging: cfg.priorityAging, finished: make(chan struct{}, cfg.maxInFlight), metrics: cfg.metrics, onAdmit: cfg.onAdmit, cooldownChanged: make(chan struct{}, 1)}
+	if cfg.maxRetryAfter <= 0 {
+		cfg.maxRetryAfter = defaultMaxRetryAfter
+	}
+	c := &Client{http: cfg.http, requests: make(chan *job), done: make(chan struct{}), closeSignal: make(chan struct{}), queuedSlots: make(chan struct{}, cfg.maxQueued), maxInFlight: cfg.maxInFlight, maxQuotaCost: maxQuotaCost, priorityAging: cfg.priorityAging, maxRetryAfter: cfg.maxRetryAfter, finished: make(chan struct{}, cfg.maxInFlight), metrics: cfg.metrics, onAdmit: cfg.onAdmit, cooldownChanged: make(chan struct{}, 1)}
 	if c.http == nil {
 		c.http = http.DefaultClient
 	}
@@ -233,7 +252,8 @@ func NewClient(options ...Option) (*Client, error) {
 // QueueLen returns the current number of requests waiting for admission.
 func (c *Client) QueueLen() int { return len(c.queuedSlots) }
 
-// Pause extends the client-wide cooldown by d from now.
+// Pause extends the client-wide cooldown by d from now. The cap set by
+// WithMaxRetryAfter does not apply to it.
 func (c *Client) Pause(d time.Duration) {
 	if d <= 0 {
 		return
@@ -328,8 +348,14 @@ func WithDeadline(t time.Time) RequestOption {
 
 // Do waits for its turn, then executes req. The request context can cancel queued
 // work or interrupt the underlying HTTP request. The returned response retains
-// its status, headers, and body; callers must close resp.Body. A 429 with a valid
-// Retry-After header starts a client-wide cooldown for later scheduled requests.
+// its status, headers, and body; callers must close resp.Body.
+//
+// A 429 with a valid Retry-After header starts a client-wide cooldown for later
+// scheduled requests. The header is valid in the two forms of RFC 9110: a
+// non-negative whole number of seconds written in ASCII digits, or an HTTP-date
+// in the future. Any other value, such as "1.5" or "5m", is ignored. A cooldown
+// longer than the cap set by WithMaxRetryAfter, 5 minutes by default, is
+// shortened to that cap.
 func (c *Client) Do(ctx context.Context, req *http.Request, options ...RequestOption) (*http.Response, error) {
 	if req == nil {
 		return nil, errors.New("httplane: nil request")
