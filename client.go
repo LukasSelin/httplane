@@ -4,6 +4,7 @@ package httplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -15,6 +16,10 @@ var ErrClientClosed = errors.New("httplane: client is closed")
 
 // ErrQueueFull is returned when the configured queued-request limit is reached.
 var ErrQueueFull = errors.New("httplane: request queue is full")
+
+// ErrInvalidConfig is returned by NewClient when a configured limit cannot be
+// enforced. The error names each offending limit.
+var ErrInvalidConfig = errors.New("httplane: invalid configuration")
 var ErrInvalidQuotaCost = errors.New("httplane: estimated quota cost cannot be negative")
 var ErrQuotaCostExceedsLimit = errors.New("httplane: estimated quota cost exceeds a configured limit")
 
@@ -104,10 +109,17 @@ func withSchedulerMetrics(metrics *schedulerMetrics) Option {
 	return func(cfg *clientConfig) { cfg.metrics = metrics }
 }
 
-// WithTokenBucket adds a token-bucket limit. Invalid buckets are ignored.
+// WithTokenBucket adds a token-bucket limit. NewClient returns
+// ErrInvalidConfig unless Capacity, Refill and Period are all positive, for the
+// bucket and for its Burst pool when one is set. The Burst pool is copied, so
+// later changes to it do not affect the client.
 func WithTokenBucket(name string, bucket TokenBucket) Option {
+	bucket.Name = name
+	if bucket.Burst != nil {
+		pool := *bucket.Burst
+		bucket.Burst = &pool
+	}
 	return func(cfg *clientConfig) {
-		bucket.Name = name
 		cfg.buckets = append(cfg.buckets, bucket)
 	}
 }
@@ -131,41 +143,63 @@ func WithMaxQueuedRequests(n int) Option { return func(cfg *clientConfig) { cfg.
 // use the default of 16.
 func WithMaxInFlightRequests(n int) Option { return func(cfg *clientConfig) { cfg.maxInFlight = n } }
 
-// WithRateLimit adds a rolling-window limit. Invalid limits are ignored.
+// WithRateLimit adds a rolling-window limit. NewClient returns
+// ErrInvalidConfig unless limit and window are both positive.
 func WithRateLimit(name string, limit int, window time.Duration) Option {
 	return func(cfg *clientConfig) {
 		cfg.limits = append(cfg.limits, RateLimit{Name: name, Limit: limit, Window: window})
 	}
 }
 
-// NewClient creates a client and its single-owner scheduler.
-func NewClient(options ...Option) *Client {
+func (l RateLimit) validate() error {
+	if l.Limit <= 0 || l.Window <= 0 {
+		return fmt.Errorf("%w: rate limit %q needs a positive limit and window, got %d per %v", ErrInvalidConfig, l.Name, l.Limit, l.Window)
+	}
+	return nil
+}
+
+func (b TokenBucket) validate() error {
+	if b.Capacity <= 0 || b.Refill <= 0 || b.Period <= 0 {
+		return fmt.Errorf("%w: token bucket %q needs a positive capacity, refill and period, got capacity %d, refill %d per %v", ErrInvalidConfig, b.Name, b.Capacity, b.Refill, b.Period)
+	}
+	if p := b.Burst; p != nil && (p.Capacity <= 0 || p.Refill <= 0 || p.Period <= 0) {
+		return fmt.Errorf("%w: burst pool of token bucket %q needs a positive capacity, refill and period, got capacity %d, refill %d per %v", ErrInvalidConfig, b.Name, p.Capacity, p.Refill, p.Period)
+	}
+	return nil
+}
+
+// validate reports every limit that cannot be enforced. Dropping one instead
+// would leave the client running with fewer limits than the caller asked for.
+func (cfg *clientConfig) validate() error {
+	errs := make([]error, 0, len(cfg.limits)+len(cfg.buckets))
+	for _, l := range cfg.limits {
+		errs = append(errs, l.validate())
+	}
+	for _, b := range cfg.buckets {
+		errs = append(errs, b.validate())
+	}
+	return errors.Join(errs...)
+}
+
+// NewClient creates a client and its single-owner scheduler. It returns an
+// error wrapping ErrInvalidConfig, and no client, if any configured rate limit
+// or token bucket is invalid.
+func NewClient(options ...Option) (*Client, error) {
 	cfg := clientConfig{http: http.DefaultClient}
 	for _, option := range options {
 		if option != nil {
 			option(&cfg)
 		}
 	}
-	limits := make([]RateLimit, 0, len(cfg.limits))
-	for _, l := range cfg.limits {
-		if l.Limit > 0 && l.Window > 0 {
-			limits = append(limits, l)
-		}
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
+	limits, buckets := cfg.limits, cfg.buckets
 	if cfg.maxQueued < 1 {
 		cfg.maxQueued = defaultMaxQueuedRequests
 	}
 	if cfg.maxInFlight < 1 {
 		cfg.maxInFlight = defaultMaxInFlightRequests
-	}
-	buckets := make([]TokenBucket, 0, len(cfg.buckets))
-	for _, b := range cfg.buckets {
-		if b.Capacity > 0 && b.Refill > 0 && b.Period > 0 {
-			if b.Burst != nil && (b.Burst.Capacity <= 0 || b.Burst.Refill <= 0 || b.Burst.Period <= 0) {
-				b.Burst = nil
-			}
-			buckets = append(buckets, b)
-		}
 	}
 	maxQuotaCost := 0
 	for _, l := range limits {
@@ -193,7 +227,7 @@ func NewClient(options ...Option) *Client {
 		c.http = http.DefaultClient
 	}
 	go c.schedule(limits, buckets)
-	return c
+	return c, nil
 }
 
 // QueueLen returns the current number of requests waiting for admission.

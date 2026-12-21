@@ -17,6 +17,15 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return fn(req)
 }
 
+func newTestClient(tb testing.TB, options ...Option) *Client {
+	tb.Helper()
+	client, err := NewClient(options...)
+	if err != nil {
+		tb.Fatalf("NewClient error = %v", err)
+	}
+	return client
+}
+
 func responseFor(req *http.Request, body string) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusOK,
@@ -27,7 +36,7 @@ func responseFor(req *http.Request, body string) *http.Response {
 }
 
 func TestDoValidatesInputs(t *testing.T) {
-	client := NewClient()
+	client := newTestClient(t)
 	defer client.Close()
 
 	if resp, err := client.Do(context.Background(), nil); err == nil {
@@ -70,7 +79,7 @@ func TestDoExecutesRequestWithConfiguredHTTPClient(t *testing.T) {
 		}
 		return responseFor(req, "ok"), nil
 	})}
-	client := NewClient(WithHTTPClient(httpClient))
+	client := newTestClient(t, WithHTTPClient(httpClient))
 	defer client.Close()
 
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.test", nil)
@@ -102,7 +111,7 @@ func TestDoExecutesRequestWithConfiguredHTTPClient(t *testing.T) {
 }
 
 func TestDoReturnsRequestContextError(t *testing.T) {
-	client := NewClient(WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	client := newTestClient(t, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return responseFor(req, "unexpected"), nil
 	})}))
 	defer client.Close()
@@ -128,7 +137,7 @@ func TestDoReturnsRequestContextError(t *testing.T) {
 }
 
 func TestCloseRejectsFurtherRequests(t *testing.T) {
-	client := NewClient()
+	client := newTestClient(t)
 	client.Close()
 	client.Close()
 
@@ -153,7 +162,7 @@ func TestCloseRejectsFurtherRequests(t *testing.T) {
 func TestCloseDoesNotInterruptInFlightRequest(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	client := NewClient(WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	client := newTestClient(t, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		close(started)
 		<-release
 		return responseFor(req, "finished"), nil
@@ -196,7 +205,7 @@ func TestCloseDoesNotInterruptInFlightRequest(t *testing.T) {
 
 func TestRateLimitDelaysSecondRequest(t *testing.T) {
 	starts := make(chan time.Time, 2)
-	client := NewClient(
+	client := newTestClient(t,
 		WithRateLimit("test", 1, 150*time.Millisecond),
 		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			starts <- time.Now()
@@ -240,4 +249,69 @@ func TestRateLimitDelaysSecondRequest(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("second Do call did not finish")
 	}
+}
+
+func TestNewClientRejectsInvalidLimits(t *testing.T) {
+	tests := []struct {
+		name   string
+		option Option
+	}{
+		{name: "zero-limit", option: WithRateLimit("zero-limit", 0, time.Second)},
+		{name: "negative-limit", option: WithRateLimit("negative-limit", -1, time.Second)},
+		{name: "zero-window", option: WithRateLimit("zero-window", 1, 0)},
+		{name: "no-capacity", option: WithTokenBucket("no-capacity", TokenBucket{Refill: 1, Period: time.Second})},
+		{name: "no-refill", option: WithTokenBucket("no-refill", TokenBucket{Capacity: 5, Period: time.Second})},
+		{name: "no-period", option: WithTokenBucket("no-period", TokenBucket{Capacity: 5, Refill: 1})},
+		{name: "bad-burst", option: WithTokenBucket("bad-burst", TokenBucket{
+			Capacity: 5, Refill: 1, Period: time.Second, Burst: &BurstPool{Capacity: 5},
+		})},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// A valid limit alongside must not mask the invalid one.
+			client, err := NewClient(WithRateLimit("valid", 1, time.Second), tt.option)
+			if client != nil {
+				client.Close()
+				t.Fatal("NewClient returned a client for an invalid limit")
+			}
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("NewClient error = %v, want %v", err, ErrInvalidConfig)
+			}
+			if !strings.Contains(err.Error(), tt.name) {
+				t.Fatalf("NewClient error = %q, want it to name %q", err, tt.name)
+			}
+		})
+	}
+}
+
+func TestNewClientReportsEveryInvalidLimit(t *testing.T) {
+	client, err := NewClient(
+		WithRateLimit("first-bad", 0, time.Second),
+		WithTokenBucket("second-bad", TokenBucket{Capacity: 5}),
+	)
+	if client != nil {
+		client.Close()
+		t.Fatal("NewClient returned a client for invalid limits")
+	}
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewClient error = %v, want %v", err, ErrInvalidConfig)
+	}
+	for _, name := range []string{"first-bad", "second-bad"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("NewClient error = %q, want it to name %q", err, name)
+		}
+	}
+}
+
+func TestNewClientCopiesBurstPool(t *testing.T) {
+	pool := &BurstPool{Capacity: 5, Refill: 1, Period: time.Second}
+	option := WithTokenBucket("api", TokenBucket{Capacity: 1, Refill: 1, Period: time.Second, Burst: pool})
+	// Invalidating the caller's pool after the option is built must not reach
+	// the limits the client validates and enforces.
+	pool.Refill = 0
+	client, err := NewClient(option)
+	if err != nil {
+		t.Fatalf("NewClient error = %v, want the pool as it was when configured", err)
+	}
+	client.Close()
 }

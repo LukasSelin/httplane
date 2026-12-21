@@ -28,7 +28,9 @@ httplane provides a central place to:
 
 A single scheduler instance owns quota state shared by its workers. Requests are ordered by deadline and expected duration, then caller-provided value, with submission order breaking ties. Once a request start is admitted, the underlying HTTP request runs concurrently. `WithRateLimit` retains its rolling-window behavior. Token buckets start full and refill according to their configured capacity, refill count, and period. A valid `Retry-After` on a 429 applies a client-wide cooldown to subsequent requests.
 
-`WithPriorityAging` controls how often a queued request gains one priority level. It defaults to 30 seconds. Pass zero or a negative duration to disable aging and keep strict priorities; with aging disabled, low-priority requests can wait indefinitely while higher-priority work fills the limit. Context cancellation still ends a wait. For example, `httplane.NewClient(httplane.WithPriorityAging(5 * time.Minute))` promotes a waiting request once every five minutes.
+`NewClient` returns an error wrapping `ErrInvalidConfig`, and no client, if any rate limit, token bucket, or burst pool has a zero or negative limit, capacity, refill, window, or period. The error names every offending limit. A limit is never dropped silently, because that would leave the client enforcing less than was asked for.
+
+`WithPriorityAging` controls how often a queued request gains one priority level. It defaults to 30 seconds. Pass zero or a negative duration to disable aging and keep strict priorities; with aging disabled, low-priority requests can wait indefinitely while higher-priority work fills the limit. Context cancellation still ends a wait. For example, `httplane.WithPriorityAging(5 * time.Minute)` promotes a waiting request once every five minutes.
 
 `WithOnAdmit` observes each request as it is admitted, before the HTTP call starts. The callback runs on that request's goroutine, so callbacks for different requests may run concurrently and should be concurrency-safe. `Admission` includes the caller context, request, original priority, quota cost, and time spent waiting since `Do` was called. It is not called for requests canceled or rejected before admission.
 
@@ -71,13 +73,16 @@ import (
 )
 
 func main() {
- client := httplane.NewClient(
+ client, err := httplane.NewClient(
   httplane.WithRateLimit("second", 10, time.Second),
   httplane.WithRateLimit("minute", 100, time.Minute),
   httplane.WithTokenBucket("burst", httplane.TokenBucket{Capacity: 10, Refill: 10, Period: time.Second}),
   httplane.WithMaxQueuedRequests(128),
   httplane.WithMaxInFlightRequests(16),
  )
+ if err != nil {
+  return // A limit was invalid; err names it.
+ }
  defer client.Close()
 
  req, _ := http.NewRequest(http.MethodGet, "https://api.example.com/resource", nil)

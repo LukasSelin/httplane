@@ -123,7 +123,7 @@ func TestSchedulerIdlesWhileBurstEligibleRequestWaitsForInFlightSlot(t *testing.
 	metrics := &schedulerMetrics{}
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
-	client := NewClient(
+	client := newTestClient(t,
 		withSchedulerMetrics(metrics),
 		WithMaxInFlightRequests(1),
 		WithTokenBucket("api", TokenBucket{

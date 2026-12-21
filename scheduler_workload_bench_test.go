@@ -42,7 +42,7 @@ func BenchmarkSchedulerWorkload(b *testing.B) {
 					for i := 0; i < dimensions; i++ {
 						options = append(options, WithRateLimit(fmt.Sprintf("quota-%d", i), 8, time.Hour))
 					}
-					client := NewClient(options...)
+					client := newTestClient(b, options...)
 					for i := 0; i < 5; i++ {
 						req, _ := http.NewRequest(http.MethodGet, "http://benchmark.invalid/warmup", nil)
 						resp, err := client.Do(context.Background(), req)
