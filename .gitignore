@@ -67,3 +67,9 @@ $RECYCLE.BIN/
 
 # Built Visual Studio Code Extensions
 *.vsix
+
+### Local working files
+.experiments/
+/DESIGN_BRIEF.md
+/DESIGN_BRIEF_ADDITIVE_BURST_POOL.md
+/DESIGN_BRIEF_REQUEST_OPTIONS.md
