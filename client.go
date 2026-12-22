@@ -20,7 +20,12 @@ var ErrQueueFull = errors.New("httplane: request queue is full")
 // ErrInvalidConfig is returned by NewClient when a configured limit cannot be
 // enforced. The error names each offending limit.
 var ErrInvalidConfig = errors.New("httplane: invalid configuration")
+
+// ErrInvalidQuotaCost is returned by Do when WithEstimatedQuotaCost is negative.
 var ErrInvalidQuotaCost = errors.New("httplane: estimated quota cost cannot be negative")
+
+// ErrQuotaCostExceedsLimit is returned by Do when a request costs more than a
+// configured limit can ever admit.
 var ErrQuotaCostExceedsLimit = errors.New("httplane: estimated quota cost exceeds a configured limit")
 
 const defaultMaxQueuedRequests = 128
@@ -273,9 +278,12 @@ func (c *Client) Pause(d time.Duration) {
 type RequestOption func(*requestConfig)
 type requestConfig struct{ hints ScheduleHints }
 
-// Priority is the scheduling class of a request. Higher priorities are admitted first.
+// Priority is the scheduling class of a request. Higher priorities are admitted
+// first. The zero value is PriorityBackground, so a request submitted without
+// WithPriority has the lowest priority.
 type Priority uint8
 
+// Priorities from lowest to highest.
 const (
 	PriorityBackground Priority = iota
 	PriorityLow
@@ -304,7 +312,8 @@ type ScheduleHints struct {
 	Deadline         time.Time
 }
 
-// WithPriority sets the request priority.
+// WithPriority sets the request priority. Without it a request runs at
+// PriorityBackground, the lowest priority.
 func WithPriority(p Priority) RequestOption {
 	return func(cfg *requestConfig) { cfg.hints.Priority = p }
 }

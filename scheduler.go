@@ -122,15 +122,36 @@ type usage struct {
 	total  int
 }
 
-// schedule owns all queue and quota state. Request execution happens concurrently
-// after its start has been admitted by every configured window.
-func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
-	defer close(c.done)
-	queue := make([]*job, 0)
-	windows := make([]usage, len(limits))
-	buckets := make([]bucketState, len(configs))
+// scheduler is the queue and quota state behind a Client. Only the goroutine
+// running Client.schedule may use it, so it needs no lock.
+type scheduler struct {
+	client   *Client
+	queue    []*job
+	windows  []usage
+	buckets  []bucketState
+	sequence uint64
+	inFlight int
+	timer    *time.Timer
+	tick     <-chan time.Time
+}
+
+// passStats describes one scheduling pass for schedulerMetrics.
+type passStats struct {
+	started    time.Time
+	scanned    uint64
+	admissions uint64
+	latencies  []time.Duration
+}
+
+func newScheduler(c *Client, limits []RateLimit, configs []TokenBucket) *scheduler {
+	s := &scheduler{
+		client:  c,
+		queue:   make([]*job, 0),
+		windows: make([]usage, len(limits)),
+		buckets: make([]bucketState, len(configs)),
+	}
 	for i, l := range limits {
-		windows[i].limit = l
+		s.windows[i].limit = l
 	}
 	for i, b := range configs {
 		now := time.Now()
@@ -139,175 +160,225 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 			state.burstTokens = float64(b.Burst.Capacity)
 			state.burstUpdated = now
 		}
-		buckets[i] = state
+		s.buckets[i] = state
 	}
-	var timer *time.Timer
+	return s
+}
+
+// schedule owns all queue and quota state. Request execution happens concurrently
+// after its start has been admitted by every configured window.
+func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
+	defer close(c.done)
+	s := newScheduler(c, limits, configs)
 	defer func() {
-		if timer != nil {
-			timer.Stop()
+		if s.timer != nil {
+			s.timer.Stop()
 		}
 	}()
-	var sequence uint64
-	inFlight := 0
-	var tick <-chan time.Time
-	enqueue := func(j *job) {
-		sequence++
-		j.sequence = sequence
-		j.enqueuedAt = time.Now()
-		queue = append(queue, j)
-		if c.metrics != nil {
-			c.metrics.mu.Lock()
-			if len(queue) > c.metrics.queueHighWater {
-				c.metrics.queueHighWater = len(queue)
-			}
-			c.metrics.mu.Unlock()
-		}
-	}
-
 	for {
-		var passStarted time.Time
+		var pass passStats
 		if c.metrics != nil {
-			passStarted = time.Now()
+			pass.started = time.Now()
 		}
-		var passScanned, passAdmissions uint64
-		var passLatencies []time.Duration
 		select {
 		case <-c.closeSignal:
-			for _, j := range queue {
-				j.deliver(result{err: ErrClientClosed})
-				<-c.queuedSlots
-			}
+			s.rejectQueued()
 			return
 		default:
 		}
 
 		// Drop canceled work before ordering it.
-		kept := queue[:0]
-		for _, j := range queue {
-			if j.ctx.Err() == nil {
-				kept = append(kept, j)
-			} else {
-				j.deliver(result{err: j.ctx.Err()})
-				<-c.queuedSlots
-			}
-		}
-		queue = kept
+		s.pruneCanceled()
 		now := time.Now()
 		// Submission sequence is the final tie-breaker, so every production job
 		// has a deterministic position without the extra work of a stable sort.
-		sort.Slice(queue, func(i, j int) bool { return beforeAt(queue[i], queue[j], now, c.priorityAging) })
-
-		cooldown := c.cooldownUntil()
-		for i := range windows {
-			windows[i].expire(now)
-		}
-		for len(queue) > 0 && inFlight < c.maxInFlight && !now.Before(cooldown) {
-			idx := -1
-			for i, candidate := range queue {
-				if c.metrics != nil {
-					passScanned++
-				}
-				if allowedCost(windows, candidate.hints.EstimatedCost) && bucketsAllowedCost(buckets, candidate.hints.EstimatedCost, candidate.hints.Priority, now) {
-					idx = i
-					break
-				}
-			}
-			if idx < 0 {
-				break
-			}
-			j := queue[idx]
-			if j.ctx.Err() != nil {
-				queue = append(queue[:idx], queue[idx+1:]...)
-				j.deliver(result{err: j.ctx.Err()})
-				<-c.queuedSlots
-				continue
-			}
-			c.lifecycleMu.Lock()
-			if c.closing {
-				c.lifecycleMu.Unlock()
-				break
-			}
-			queue = append(queue[:idx], queue[idx+1:]...)
-			for i := range windows {
-				windows[i].starts = append(windows[i].starts, now)
-				windows[i].costs = append(windows[i].costs, j.hints.EstimatedCost)
-				windows[i].total += j.hints.EstimatedCost
-			}
-			consumeBucketsCost(buckets, now, j.hints.EstimatedCost, j.hints.Priority)
-			<-c.queuedSlots
-			inFlight++
-			if c.metrics != nil {
-				passAdmissions++
-				if !j.submittedAt.IsZero() {
-					passLatencies = append(passLatencies, time.Since(j.submittedAt))
-				}
-			}
-			go func(j *job) {
-				if c.onAdmit != nil {
-					c.onAdmit(Admission{Context: j.ctx, Request: j.req, Priority: j.hints.Priority, Cost: j.hints.EstimatedCost, Waited: time.Since(j.submittedAt)})
-				}
-				req := j.req.WithContext(j.ctx)
-				resp, err := c.http.Do(req)
-				if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
-					if until, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now(), c.maxRetryAfter); ok {
-						c.setCooldown(until)
-					}
-				}
-				if err != nil && resp != nil {
-					if closeErr := resp.Body.Close(); closeErr != nil {
-						err = errors.Join(err, closeErr)
-					}
-					resp = nil
-				}
-				j.deliver(result{resp, err})
-				c.finished <- struct{}{}
-			}(j)
-			c.lifecycleMu.Unlock()
-		}
-
-		if timer != nil {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		}
-		tick = nil
-		if len(queue) > 0 {
-			if wait, ok := queueAdmissionWait(queue, windows, buckets, c.cooldownUntil(), time.Now()); ok {
-				timer = time.NewTimer(wait)
-				tick = timer.C
-			}
-		}
+		sort.Slice(s.queue, func(i, j int) bool { return beforeAt(s.queue[i], s.queue[j], now, c.priorityAging) })
+		s.admit(now, &pass)
+		s.armTimer(now)
 		if c.metrics != nil {
-			c.metrics.recordPass(time.Since(passStarted), passScanned, passAdmissions, passLatencies, len(queue))
+			c.metrics.recordPass(time.Since(pass.started), pass.scanned, pass.admissions, pass.latencies, len(s.queue))
 		}
 
+		if !s.wait() {
+			s.rejectQueued()
+			return
+		}
+	}
+}
+
+func (s *scheduler) enqueue(j *job) {
+	s.sequence++
+	j.sequence = s.sequence
+	j.enqueuedAt = time.Now()
+	s.queue = append(s.queue, j)
+	if m := s.client.metrics; m != nil {
+		m.mu.Lock()
+		if len(s.queue) > m.queueHighWater {
+			m.queueHighWater = len(s.queue)
+		}
+		m.mu.Unlock()
+	}
+}
+
+// rejectQueued fails every waiting request because the client is closing.
+func (s *scheduler) rejectQueued() {
+	for _, j := range s.queue {
+		j.deliver(result{err: ErrClientClosed})
+		<-s.client.queuedSlots
+	}
+}
+
+func (s *scheduler) pruneCanceled() {
+	kept := s.queue[:0]
+	for _, j := range s.queue {
+		if j.ctx.Err() == nil {
+			kept = append(kept, j)
+		} else {
+			j.deliver(result{err: j.ctx.Err()})
+			<-s.client.queuedSlots
+		}
+	}
+	s.queue = kept
+}
+
+// admit starts queued requests in rank order until none fits the quota, the
+// in-flight limit is reached, or a cooldown applies. The queue must be sorted.
+func (s *scheduler) admit(now time.Time, pass *passStats) {
+	c := s.client
+	cooldown := c.cooldownUntil()
+	for i := range s.windows {
+		s.windows[i].expire(now)
+	}
+	for len(s.queue) > 0 && s.inFlight < c.maxInFlight && !now.Before(cooldown) {
+		idx := s.nextEligible(now, pass)
+		if idx < 0 {
+			return
+		}
+		j := s.queue[idx]
+		if j.ctx.Err() != nil {
+			s.queue = append(s.queue[:idx], s.queue[idx+1:]...)
+			j.deliver(result{err: j.ctx.Err()})
+			<-c.queuedSlots
+			continue
+		}
+		if !s.start(idx, now, pass) {
+			return
+		}
+	}
+}
+
+// nextEligible returns the index of the highest ranked request that fits every
+// limit, or -1 if none does.
+func (s *scheduler) nextEligible(now time.Time, pass *passStats) int {
+	for i, candidate := range s.queue {
+		pass.scanned++
+		if allowedCost(s.windows, candidate.hints.EstimatedCost) && bucketsAllowedCost(s.buckets, candidate.hints.EstimatedCost, candidate.hints.Priority, now) {
+			return i
+		}
+	}
+	return -1
+}
+
+// start charges the quota for the request at idx and runs it on its own
+// goroutine. It reports false, and starts nothing, if the client is closing.
+func (s *scheduler) start(idx int, now time.Time, pass *passStats) bool {
+	c := s.client
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.closing {
+		return false
+	}
+	j := s.queue[idx]
+	s.queue = append(s.queue[:idx], s.queue[idx+1:]...)
+	for i := range s.windows {
+		w := &s.windows[i]
+		w.starts = append(w.starts, now)
+		w.costs = append(w.costs, j.hints.EstimatedCost)
+		w.total += j.hints.EstimatedCost
+	}
+	consumeBucketsCost(s.buckets, now, j.hints.EstimatedCost)
+	<-c.queuedSlots
+	s.inFlight++
+	if c.metrics != nil {
+		pass.admissions++
+		if !j.submittedAt.IsZero() {
+			pass.latencies = append(pass.latencies, time.Since(j.submittedAt))
+		}
+	}
+	go c.execute(j)
+	return true
+}
+
+// execute sends an admitted request and delivers its result.
+func (c *Client) execute(j *job) {
+	if c.onAdmit != nil {
+		c.onAdmit(Admission{Context: j.ctx, Request: j.req, Priority: j.hints.Priority, Cost: j.hints.EstimatedCost, Waited: time.Since(j.submittedAt)})
+	}
+	req := j.req.WithContext(j.ctx)
+	resp, err := c.http.Do(req)
+	if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+		if until, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now(), c.maxRetryAfter); ok {
+			c.setCooldown(until)
+		}
+	}
+	if err != nil && resp != nil {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+		resp = nil
+	}
+	j.deliver(result{resp, err})
+	c.finished <- struct{}{}
+}
+
+// armTimer schedules the next pass for when quota or a cooldown can next admit
+// a queued request. It must get the same now as the pass's admit call: judged at
+// a later time, a request that became eligible in between would look as if it
+// needed no timer, and nothing would wake the scheduler for it.
+func (s *scheduler) armTimer(now time.Time) {
+	if s.timer != nil && !s.timer.Stop() {
 		select {
-		case j := <-c.requests:
-			enqueue(j)
-			// Collect senders that are already waiting before starting another
-			// full queue sort. This amortizes ordering work during bursts while
-			// keeping the drain nonblocking for request-start responsiveness.
-		drainArrivals:
-			for {
-				select {
-				case queued := <-c.requests:
-					enqueue(queued)
-				default:
-					break drainArrivals
-				}
-			}
-		case <-tick:
-		case <-c.cooldownChanged:
-		case <-c.finished:
-			inFlight--
-		case <-c.closeSignal:
-			for _, j := range queue {
-				j.deliver(result{err: ErrClientClosed})
-				<-c.queuedSlots
-			}
+		case <-s.timer.C:
+		default:
+		}
+	}
+	s.tick = nil
+	if len(s.queue) == 0 {
+		return
+	}
+	if wait, ok := queueAdmissionWait(s.queue, s.windows, s.buckets, s.client.cooldownUntil(), now); ok {
+		s.timer = time.NewTimer(wait - time.Since(now))
+		s.tick = s.timer.C
+	}
+}
+
+// wait blocks until an event that can change the outcome of the next pass. It
+// reports false if the client is closing.
+func (s *scheduler) wait() bool {
+	c := s.client
+	select {
+	case j := <-c.requests:
+		s.enqueue(j)
+		s.drainArrivals()
+	case <-s.tick:
+	case <-c.cooldownChanged:
+	case <-c.finished:
+		s.inFlight--
+	case <-c.closeSignal:
+		return false
+	}
+	return true
+}
+
+// drainArrivals collects senders that are already waiting before another full
+// queue sort. This amortizes ordering work during bursts while staying
+// nonblocking for request-start responsiveness.
+func (s *scheduler) drainArrivals() {
+	for {
+		select {
+		case j := <-s.client.requests:
+			s.enqueue(j)
+		default:
 			return
 		}
 	}
@@ -357,7 +428,7 @@ func bucketsAllowedCost(bs []bucketState, cost int, priority Priority, now time.
 	}
 	return true
 }
-func consumeBucketsCost(bs []bucketState, now time.Time, cost int, priority Priority) {
+func consumeBucketsCost(bs []bucketState, now time.Time, cost int) {
 	for i := range bs {
 		b := &bs[i]
 		b.refill(now)
@@ -504,55 +575,80 @@ func queueAdmissionWait(queue []*job, ws []usage, bs []bucketState, cooldown, no
 func admissionWaitCost(ws []usage, bs []bucketState, cost int, priority Priority, now time.Time) (time.Duration, bool) {
 	var wait time.Duration
 	blocked := false
-	for _, u := range ws {
-		total := u.total
-		if len(u.costs) == 0 {
-			total = len(u.starts)
-		}
-		if total+cost > u.limit.Limit {
-			needed := total + cost - u.limit.Limit
-			released := 0
-			for i, s := range u.starts {
-				entryCost := 1
-				if i < len(u.costs) {
-					entryCost = u.costs[i]
-				}
-				released += entryCost
-				if released >= needed {
-					d := s.Add(u.limit.Window).Sub(now)
-					if !blocked || d > wait {
-						wait, blocked = d, true
-					}
-					break
-				}
-			}
+	for i := range ws {
+		if d, ok := ws[i].admissionWait(cost, now); ok && (!blocked || d > wait) {
+			wait, blocked = d, true
 		}
 	}
 	for i := range bs {
-		bs[i].refill(now)
-		bs[i].refillBurst(now)
-		b := &bs[i]
-		if b.tokens < float64(cost) {
-			if b.config.Burst != nil && b.burstTokens >= float64(cost) && (priority >= b.config.Burst.ReserveBelow || b.burstTokens >= float64(b.config.Burst.Capacity)) {
-				// The burst pool covers this request, so this bucket is not
-				// what it is waiting on. Reporting it as blocked with a zero
-				// wait would re-arm the timer immediately on every pass.
-				continue
-			}
-			d := time.Duration((float64(cost) - b.tokens) * b.config.Period.Seconds() / float64(b.config.Refill) * float64(time.Second))
-			if b.config.Burst != nil && priority < b.config.Burst.ReserveBelow && b.burstTokens < float64(b.config.Burst.Capacity) {
-				p := b.config.Burst
-				full := time.Duration((float64(p.Capacity) - b.burstTokens) * p.Period.Seconds() / float64(p.Refill) * float64(time.Second))
-				if full < d {
-					d = full
-				}
-			}
-			if !blocked || d > wait {
-				wait, blocked = d, true
-			}
+		if d, ok := bs[i].admissionWait(cost, priority, now); ok && (!blocked || d > wait) {
+			wait, blocked = d, true
 		}
 	}
 	return wait, blocked
+}
+
+// admissionWait returns how long until enough of the window expires to fit
+// cost. It reports false if the window is not blocking the request.
+func (u *usage) admissionWait(cost int, now time.Time) (time.Duration, bool) {
+	total := u.total
+	if len(u.costs) == 0 {
+		total = len(u.starts)
+	}
+	needed := total + cost - u.limit.Limit
+	if needed <= 0 {
+		return 0, false
+	}
+	released := 0
+	for i, s := range u.starts {
+		entryCost := 1
+		if i < len(u.costs) {
+			entryCost = u.costs[i]
+		}
+		released += entryCost
+		if released >= needed {
+			return s.Add(u.limit.Window).Sub(now), true
+		}
+	}
+	return 0, false
+}
+
+// admissionWait returns how long until the steady bucket or the burst pool,
+// whichever is sooner, can cover cost. It reports false if the bucket is not
+// blocking the request.
+func (b *bucketState) admissionWait(cost int, priority Priority, now time.Time) (time.Duration, bool) {
+	b.refill(now)
+	b.refillBurst(now)
+	need := float64(cost)
+	if b.tokens >= need {
+		return 0, false
+	}
+	var wait time.Duration
+	blocked := false
+	// A source that cannot hold cost never covers it, however long it refills.
+	if cost <= b.config.Capacity {
+		wait, blocked = refillWait(need-b.tokens, b.config.Refill, b.config.Period), true
+	}
+	if p := b.config.Burst; p != nil && cost <= p.Capacity {
+		if priority < p.ReserveBelow {
+			need = float64(p.Capacity)
+		}
+		if b.burstTokens >= need {
+			// The pool covers this request, so this bucket is not what it is
+			// waiting on. Reporting it as blocked with a zero wait would re-arm
+			// the timer immediately on every pass.
+			return 0, false
+		}
+		if d := refillWait(need-b.burstTokens, p.Refill, p.Period); !blocked || d < wait {
+			wait, blocked = d, true
+		}
+	}
+	return wait, blocked
+}
+
+// refillWait returns how long a bucket takes to gain the given tokens.
+func refillWait(tokens float64, refill int, period time.Duration) time.Duration {
+	return time.Duration(tokens * period.Seconds() / float64(refill) * float64(time.Second))
 }
 
 func waitDuration(windows []usage, now time.Time) (time.Duration, bool) {

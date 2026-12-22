@@ -31,6 +31,13 @@ linters:
     - unused
     - unconvert
     - usestdlibvars
+  exclusions:
+    rules:
+      # Fuzz targets and benchmarks read best as one top-to-bottom function.
+      - path: _test\.go
+        linters:
+          - funlen
+          - gocognit
 
 formatters:
   enable:

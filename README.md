@@ -1,10 +1,21 @@
 # httplane
 
+[![CI](https://github.com/LukasSelin/httplane/actions/workflows/ci.yml/badge.svg)](https://github.com/LukasSelin/httplane/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/LukasSelin/httplane.svg)](https://pkg.go.dev/github.com/LukasSelin/httplane)
+
 **A channel-based, quota-aware HTTP request scheduler for Go.**
 
 httplane helps Go applications coordinate HTTP requests from multiple workers while respecting external API rate limits.
 
 Instead of letting every worker manage its own rate limits, workers submit requests to a shared scheduler. The scheduler controls when requests start and applies configured rolling-window and token-bucket limits.
+
+## Install
+
+```sh
+go get github.com/LukasSelin/httplane
+```
+
+Requires Go 1.22 or later. httplane has no dependencies outside the standard library.
 
 ## Why?
 
@@ -26,7 +37,20 @@ httplane provides a central place to:
                      └── Rolling-Window Limits
 ```
 
-A single scheduler instance owns quota state shared by its workers. Requests are ordered by deadline and expected duration, then caller-provided value, with submission order breaking ties. Once a request start is admitted, the underlying HTTP request runs concurrently. `WithRateLimit` retains its rolling-window behavior. Token buckets start full and refill according to their configured capacity, refill count, and period. A valid `Retry-After` on a 429 applies a client-wide cooldown to subsequent requests. It is valid in the two forms of RFC 9110: a non-negative whole number of seconds in ASCII digits (`120`), or an HTTP-date in the future (`Wed, 21 Oct 2026 07:28:00 GMT`). Any other value, such as `1.5` or `5m`, is ignored. A cooldown longer than the cap is shortened to the cap, not ignored; the cap is 5 minutes by default and is set with `WithMaxRetryAfter`, where zero or a negative duration selects the default. The cap does not apply to `Pause`.
+A single scheduler instance owns quota state shared by its workers. Queued requests are ordered by the rules in [Scheduling order](#scheduling-order). Once a request start is admitted, the underlying HTTP request runs concurrently. `WithRateLimit` retains its rolling-window behavior. Token buckets start full and refill according to their configured capacity, refill count, and period. A valid `Retry-After` on a 429 applies a client-wide cooldown to subsequent requests. It is valid in the two forms of RFC 9110: a non-negative whole number of seconds in ASCII digits (`120`), or an HTTP-date in the future (`Wed, 21 Oct 2026 07:28:00 GMT`). Any other value, such as `1.5` or `5m`, is ignored. A cooldown longer than the cap is shortened to the cap, not ignored; the cap is 5 minutes by default and is set with `WithMaxRetryAfter`, where zero or a negative duration selects the default. The cap does not apply to `Pause`.
+
+### Scheduling order
+
+Queued requests are ranked by the first of these that differs:
+
+1. **Priority**, highest first: `PriorityCritical`, `PriorityHigh`, `PriorityNormal`, `PriorityLow`, `PriorityBackground`. Set it with `WithPriority`. **A request without it runs at `PriorityBackground`, the lowest.** Waiting raises a request's priority over time; see `WithPriorityAging` below.
+2. **Latest start time**, earliest first: the deadline (`WithDeadline`) minus the expected duration (`WithExpectedDuration`). Requests with a deadline go before those without one. An expected duration has no effect on its own.
+3. **Value** (`WithValue`), highest first.
+4. **Submission order**, oldest first.
+
+A deadline only affects ordering. It does not cancel a request that misses it; use the context for that.
+
+### Options and behavior
 
 `NewClient` returns an error wrapping `ErrInvalidConfig`, and no client, if any rate limit, token bucket, or burst pool has a zero or negative limit, capacity, refill, window, or period. The error names every offending limit. A limit is never dropped silently, because that would leave the client enforcing less than was asked for.
 
@@ -38,7 +62,7 @@ A single scheduler instance owns quota state shared by its workers. Requests are
 
 `WithEstimatedQuotaCost` applies one integer cost uniformly to every configured rolling window and token bucket. Omitted or zero cost means one; negative costs return `ErrInvalidQuotaCost`, and costs larger than any configured limit or bucket capacity return `ErrQuotaCostExceedsLimit` before using queue capacity. Queue order remains based on the scheduling hints. If the highest ranked queued request cannot currently fit, the scheduler can start the first later request that fits; repeated arrivals can delay a large-cost request.
 
-A token bucket's optional `Burst` pool is an alternative source of tokens within that one limit. Requests use the steady bucket first and use the pool only when the steady bucket cannot cover their full cost; costs are never split. Unlike a second `WithTokenBucket`, which is a separate conjunctive limit and requires tokens in both buckets, a burst pool adds capacity and refill allowance to its parent bucket. `ReserveBelow` keeps the pool for requests at or above that caller-set priority until the pool is full; aging does not change this reservation check. For example:
+A token bucket's optional `Burst` pool is an alternative source of tokens within that one limit. Requests use the steady bucket first and use the pool only when the steady bucket cannot cover their full cost; costs are never split. Unlike a second `WithTokenBucket`, which is a separate conjunctive limit and requires tokens in both buckets, a burst pool adds capacity and refill allowance to its parent bucket. `ReserveBelow` keeps the pool for requests at or above that caller-set priority until the pool is full; aging does not change this reservation check. Because the default priority is the lowest, requests that should use a reserved pool need `WithPriority`. For example:
 
 ```go
 httplane.WithTokenBucket("api", httplane.TokenBucket{
@@ -52,7 +76,7 @@ httplane.WithTokenBucket("api", httplane.TokenBucket{
 ## Features
 
 - **Multi-dimensional limits:** Support per-second, per-minute, hourly, and other quota windows.
-- **Scheduling hints:** Order requests by deadline, expected duration, and caller-provided value.
+- **Scheduling hints:** Order requests by priority, deadline, expected duration, and caller-provided value.
 - **Worker coordination:** Multiple goroutines share one scheduler.
 - **Rolling-window limits:** Apply multiple configured request-start limits.
 - **Bounded work:** Queue up to 128 waiting requests and run up to 16 HTTP requests concurrently by default. Configure these limits with `WithMaxQueuedRequests` and `WithMaxInFlightRequests`. `Do` returns `ErrQueueFull` when the waiting queue is full.
@@ -66,41 +90,49 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"log"
 	"net/http"
 	"time"
 
-	"httplane"
+	"github.com/LukasSelin/httplane"
 )
 
 func main() {
- client, err := httplane.NewClient(
-  httplane.WithRateLimit("second", 10, time.Second),
-  httplane.WithRateLimit("minute", 100, time.Minute),
-  httplane.WithTokenBucket("burst", httplane.TokenBucket{Capacity: 10, Refill: 10, Period: time.Second}),
-  httplane.WithMaxQueuedRequests(128),
-  httplane.WithMaxInFlightRequests(16),
- )
- if err != nil {
-  return // A limit was invalid; err names it.
- }
- defer client.Close()
+	client, err := httplane.NewClient(
+		httplane.WithRateLimit("second", 10, time.Second),
+		httplane.WithRateLimit("minute", 100, time.Minute),
+		httplane.WithTokenBucket("burst", httplane.TokenBucket{Capacity: 10, Refill: 10, Period: time.Second}),
+		httplane.WithMaxQueuedRequests(128),
+		httplane.WithMaxInFlightRequests(16),
+	)
+	if err != nil {
+		log.Fatal(err) // A limit was invalid; err names it.
+	}
+	defer client.Close()
 
- req, _ := http.NewRequest(http.MethodGet, "https://api.example.com/resource", nil)
- resp, err := client.Do(context.Background(), req,
-  httplane.WithValue(1),
-  httplane.WithExpectedDuration(200*time.Millisecond),
-  httplane.WithDeadline(time.Now().Add(time.Second)),
- )
- if err != nil {
-  return
- }
- defer resp.Body.Close() // StatusCode and Header are available here, including on 429.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example.com/resource", nil)
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	resp, err := client.Do(ctx, req,
+		httplane.WithPriority(httplane.PriorityHigh),
+		httplane.WithDeadline(time.Now().Add(time.Second)),
+		httplane.WithExpectedDuration(200*time.Millisecond),
+	)
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	defer resp.Body.Close()
+	fmt.Println(resp.Status) // Any status can arrive here, including 429.
 }
 ```
 
 Multiple workers can safely use the same client and scheduler.
-
-*API design is illustrative and subject to change.*
 
 ## Design principles
 
@@ -121,8 +153,8 @@ httplane is designed for APIs with shared request limits, including:
 
 ## Status
 
-Early development. API, package structure, and feature set may evolve.
+Early development. The API, package structure, and feature set may change before v1.0.0.
 
 ## License
 
-TBD
+[MIT](LICENSE)

@@ -21,7 +21,7 @@ func BenchmarkSchedulerSelection(b *testing.B) {
 				base := time.Unix(1_700_000_000, 0)
 				b.ReportAllocs()
 				b.ResetTimer()
-				for iter := 0; iter < b.N; iter++ {
+				for range b.N {
 					queue := append([]*job(nil), jobs...)
 					windows := benchmarkWindows(dimensions, base)
 					sortJobsAt(queue, base)
@@ -78,7 +78,7 @@ func benchmarkWindows(dimensions int, now time.Time) []usage {
 		windows[i] = usage{limit: RateLimit{Limit: 64, Window: time.Minute}}
 		// Occupy most of each window so weighted jobs at the queue head are
 		// blocked while one-unit requests remain eligible.
-		for j := 0; j < 56; j++ {
+		for range 56 {
 			windows[i].starts = append(windows[i].starts, now)
 			windows[i].costs = append(windows[i].costs, 1)
 		}

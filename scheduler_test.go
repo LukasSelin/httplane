@@ -120,6 +120,119 @@ func TestAdmissionWaitCostAgreesWithBurstEligibility(t *testing.T) {
 	}
 }
 
+func TestBucketAdmissionWaitUsesSoonestSource(t *testing.T) {
+	now := time.Unix(100, 0)
+	// An empty steady bucket gains a token every 10s, an empty pool every 1s.
+	slowSteady := TokenBucket{
+		Capacity: 2, Refill: 1, Period: 10 * time.Second,
+		Burst: &BurstPool{Capacity: 5, Refill: 1, Period: time.Second, ReserveBelow: PriorityNormal},
+	}
+	slowPool := TokenBucket{
+		Capacity: 2, Refill: 1, Period: time.Second,
+		Burst: &BurstPool{Capacity: 1, Refill: 1, Period: 10 * time.Second, ReserveBelow: PriorityNormal},
+	}
+	tests := []struct {
+		name     string
+		config   TokenBucket
+		cost     int
+		priority Priority
+		want     time.Duration
+	}{
+		{name: "pool refills first", config: slowSteady, cost: 1, priority: PriorityNormal, want: time.Second},
+		{name: "steady bucket refills first", config: slowPool, cost: 1, priority: PriorityNormal, want: time.Second},
+		{name: "reserved priority waits for a full pool", config: slowSteady, cost: 1, priority: PriorityLow, want: 5 * time.Second},
+		{name: "cost only the pool can hold", config: slowSteady, cost: 3, priority: PriorityNormal, want: 3 * time.Second},
+		{name: "cost only the steady bucket can hold", config: slowPool, cost: 2, priority: PriorityNormal, want: 2 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := bucketState{config: tt.config, updated: now, burstUpdated: now}
+			wait, blocked := b.admissionWait(tt.cost, tt.priority, now)
+			if !blocked || wait != tt.want {
+				t.Fatalf("admissionWait = (%v, %v), want (%v, true)", wait, blocked, tt.want)
+			}
+		})
+	}
+}
+
+func TestBurstPoolRefillAdmitsWaitingRequest(t *testing.T) {
+	client := newTestClient(t,
+		WithTokenBucket("api", TokenBucket{
+			Capacity: 1, Refill: 1, Period: time.Hour,
+			Burst: &BurstPool{Capacity: 1, Refill: 10, Period: time.Second},
+		}),
+		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return responseFor(req, "ok"), nil
+		})}),
+	)
+	defer client.Close()
+
+	// The first two requests take the steady token and the pool's only token.
+	// Nothing but the pool's refill can wake the scheduler for the third.
+	done := make(chan error, 1)
+	go func() {
+		for range 3 {
+			if err := doAndClose(client); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Do error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("third request was not admitted when the burst pool refilled")
+	}
+}
+
+func TestArmTimerCoversRequestThatBecomesEligibleDuringPass(t *testing.T) {
+	tests := []struct {
+		name     string
+		limits   []RateLimit
+		buckets  []TokenBucket
+		cooldown time.Duration
+	}{
+		{name: "rate limit", limits: []RateLimit{{Limit: 1, Window: time.Millisecond}}},
+		{name: "token bucket", buckets: []TokenBucket{{Capacity: 1, Refill: 1, Period: time.Millisecond}}},
+		{name: "cooldown", cooldown: time.Millisecond},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Now()
+			c := &Client{maxInFlight: 1, cooldown: now.Add(tt.cooldown)}
+			s := newScheduler(c, tt.limits, tt.buckets)
+			for i := range s.windows {
+				s.windows[i] = usage{limit: tt.limits[i], starts: []time.Time{now}, costs: []int{1}, total: 1}
+			}
+			for i := range s.buckets {
+				s.buckets[i].tokens, s.buckets[i].updated = 0, now
+			}
+			s.queue = []*job{{ctx: context.Background(), hints: ScheduleHints{EstimatedCost: 1}}}
+
+			var pass passStats
+			s.admit(now, &pass)
+			if len(s.queue) != 1 {
+				t.Fatal("request was admitted before it was eligible")
+			}
+			// A slow pass: the request becomes eligible before the timer is set.
+			time.Sleep(5 * time.Millisecond)
+			s.armTimer(now)
+			if s.tick == nil {
+				t.Fatal("no timer is set, so the waiting request would stall")
+			}
+			select {
+			case <-s.tick:
+			case <-time.After(time.Second):
+				t.Fatal("timer did not fire for a request that is already eligible")
+			}
+		})
+	}
+}
+
 func TestSchedulerIdlesWhileBurstEligibleRequestWaitsForInFlightSlot(t *testing.T) {
 	metrics := &schedulerMetrics{}
 	started := make(chan struct{}, 2)

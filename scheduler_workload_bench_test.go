@@ -41,7 +41,7 @@ func BenchmarkRequestSubmissionSustained(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			var wg sync.WaitGroup
-			for worker := 0; worker < workers; worker++ {
+			for worker := range workers {
 				count := b.N / workers
 				if worker < b.N%workers {
 					count++
@@ -49,8 +49,8 @@ func BenchmarkRequestSubmissionSustained(b *testing.B) {
 				wg.Add(1)
 				go func(count int) {
 					defer wg.Done()
-					for i := 0; i < count; i++ {
-						req, _ := http.NewRequest(http.MethodGet, "http://benchmark.invalid/", nil)
+					for range count {
+						req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://benchmark.invalid/", nil)
 						resp, err := client.Do(ctx, req)
 						if err != nil {
 							b.Error(err)
@@ -77,23 +77,25 @@ func BenchmarkSchedulerWorkload(b *testing.B) {
 				b.StopTimer()
 				var totalPasses, totalScanned, totalAdmissions uint64
 				var totalPassDuration, maxPassDuration time.Duration
-				var allStartLatencies []time.Duration
+				// Each iteration admits three requests after its warmup.
+				allStartLatencies := make([]time.Duration, 0, 3*b.N)
 				var maxQueue int
-				for iter := 0; iter < b.N; iter++ {
+				for range b.N {
 					metrics := &schedulerMetrics{}
 					starts := make(chan struct{}, queueSize+1)
-					options := []Option{
+					options := make([]Option, 0, 4+dimensions)
+					options = append(options,
 						WithHTTPClient(&http.Client{Transport: immediateTransport{started: starts}}),
-						WithMaxQueuedRequests(queueSize + 1),
+						WithMaxQueuedRequests(queueSize+1),
 						WithMaxInFlightRequests(16),
 						withSchedulerMetrics(metrics),
-					}
-					for i := 0; i < dimensions; i++ {
+					)
+					for i := range dimensions {
 						options = append(options, WithRateLimit(fmt.Sprintf("quota-%d", i), 8, time.Hour))
 					}
 					client := newTestClient(b, options...)
-					for i := 0; i < 5; i++ {
-						req, _ := http.NewRequest(http.MethodGet, "http://benchmark.invalid/warmup", nil)
+					for range 5 {
+						req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://benchmark.invalid/warmup", nil)
 						resp, err := client.Do(context.Background(), req)
 						if err != nil {
 							b.Fatal(err)
@@ -106,7 +108,7 @@ func BenchmarkSchedulerWorkload(b *testing.B) {
 					contexts := make([]context.CancelFunc, queueSize)
 					results := make(chan error, queueSize+1)
 					b.StartTimer()
-					for i := 0; i < queueSize; i++ {
+					for i := range queueSize {
 						ctx, cancel := context.WithCancel(context.Background())
 						contexts[i] = cancel
 						cost := 1
@@ -114,7 +116,7 @@ func BenchmarkSchedulerWorkload(b *testing.B) {
 							cost = 4
 						}
 						go func(cost int) {
-							req, _ := http.NewRequest(http.MethodGet, "http://benchmark.invalid/", nil)
+							req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://benchmark.invalid/", nil)
 							resp, err := client.Do(ctx, req, WithEstimatedQuotaCost(cost), WithValue(float64(queueSize-i)))
 							if resp != nil && resp.Body != nil {
 								_ = resp.Body.Close()
@@ -129,21 +131,21 @@ func BenchmarkSchedulerWorkload(b *testing.B) {
 					client.cooldown = time.Time{}
 					client.cooldownMu.Unlock()
 					go func() {
-						req, _ := http.NewRequest(http.MethodGet, "http://benchmark.invalid/wake", nil)
+						req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://benchmark.invalid/wake", nil)
 						resp, err := client.Do(context.Background(), req, WithValue(-1))
 						if resp != nil && resp.Body != nil {
 							_ = resp.Body.Close()
 						}
 						results <- err
 					}()
-					for i := 0; i < 3; i++ {
+					for range 3 {
 						<-starts
 					}
 					for _, cancel := range contexts {
 						cancel()
 					}
 					client.Close()
-					for i := 0; i < queueSize+1; i++ {
+					for range queueSize + 1 {
 						<-results
 					}
 					b.StopTimer()

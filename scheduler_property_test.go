@@ -173,6 +173,56 @@ func FuzzWaitDurationMatchesReleaseTimes(f *testing.F) {
 	})
 }
 
+// FuzzBucketAdmissionWaitMatchesEligibility checks that a bucket's reported wait
+// is exactly when the request starts to fit: a later wake-up stalls the request
+// and an earlier one wastes a pass.
+func FuzzBucketAdmissionWaitMatchesEligibility(f *testing.F) {
+	f.Add([]byte{0, 0, 200, 0, 0, 5, 0, 0, 0, 0})   // The pool refills first.
+	f.Add([]byte{3, 3, 5, 0, 0, 200, 2, 0, 0, 0})   // The steady bucket refills first.
+	f.Add([]byte{0, 0, 200, 4, 0, 5, 2, 0, 0, 100}) // Reserved until the pool is full.
+	f.Add([]byte{0, 0, 200, 4, 0, 5, 0, 3, 0, 0})   // Only the pool can hold the cost.
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) < 10 {
+			return
+		}
+		config := TokenBucket{
+			Capacity: int(data[0]%8) + 1, Refill: int(data[1]%8) + 1, Period: (time.Duration(data[2]) + 1) * time.Millisecond,
+			Burst: &BurstPool{
+				Capacity: int(data[3]%8) + 1, Refill: int(data[4]%8) + 1, Period: (time.Duration(data[5]) + 1) * time.Millisecond,
+				ReserveBelow: Priority(data[6] % 5),
+			},
+		}
+		cost, priority := int(data[7]%8)+1, Priority(data[6]/5%5)
+		if cost > config.Capacity && cost > config.Burst.Capacity {
+			return // Do rejects a cost that no source can hold.
+		}
+		now := time.Unix(500, 0)
+		state := bucketState{
+			config: config, updated: now, burstUpdated: now,
+			tokens:      float64(config.Capacity) * float64(data[8]) / 255,
+			burstTokens: float64(config.Burst.Capacity) * float64(data[9]) / 255,
+		}
+		eligibleAt := func(at time.Time) bool {
+			return bucketsAllowedCost([]bucketState{state}, cost, priority, at)
+		}
+		probe := state
+		wait, blocked := probe.admissionWait(cost, priority, now)
+		if blocked == eligibleAt(now) {
+			t.Fatalf("blocked = %v, but eligible now = %v", blocked, eligibleAt(now))
+		}
+		if !blocked {
+			return
+		}
+		const slack = time.Microsecond // Allows for floating-point rounding.
+		if !eligibleAt(now.Add(wait + slack)) {
+			t.Fatalf("request is still not eligible after its wait of %v", wait)
+		}
+		if wait > slack && eligibleAt(now.Add(wait-slack)) {
+			t.Fatalf("request was eligible before its wait of %v ended", wait)
+		}
+	})
+}
+
 func TestBeforeUsesFinitePriorityValues(t *testing.T) {
 	values := []float64{-math.MaxFloat64, -1, 0, 1, math.MaxFloat64}
 	for i, aValue := range values {
