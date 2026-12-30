@@ -110,6 +110,7 @@ type Client struct {
 	metrics         *schedulerMetrics
 	onAdmit         func(Admission)
 	cooldownChanged chan struct{}
+	shared          *sharedQuota // Nil without WithSharedQuota.
 }
 
 // Admission describes a request the scheduler has just admitted.
@@ -135,6 +136,8 @@ type clientConfig struct {
 	maxRetryAfter    time.Duration
 	metrics          *schedulerMetrics
 	onAdmit          func(Admission)
+	shared           *sharedConfig
+	sharedHook       func(*sharedQuota)
 }
 
 // WithOnAdmit registers a callback that runs on each admitted request's
@@ -250,19 +253,20 @@ func (b TokenBucket) validate() error {
 // validate reports every limit that cannot be enforced. Dropping one instead
 // would leave the client running with fewer limits than the caller asked for.
 func (cfg *clientConfig) validate() error {
-	errs := make([]error, 0, len(cfg.limits)+len(cfg.buckets))
+	errs := make([]error, 0, len(cfg.limits)+len(cfg.buckets)+1)
 	for _, l := range cfg.limits {
 		errs = append(errs, l.validate())
 	}
 	for _, b := range cfg.buckets {
 		errs = append(errs, b.validate())
 	}
+	errs = append(errs, cfg.validateShared())
 	return errors.Join(errs...)
 }
 
 // NewClient creates a client and its single-owner scheduler. It returns an
 // error wrapping ErrInvalidConfig, and no client, if any configured rate limit
-// or token bucket is invalid.
+// or token bucket is invalid, or if a shared quota cannot work with the rest.
 func NewClient(options ...Option) (*Client, error) {
 	cfg := clientConfig{http: http.DefaultClient}
 	for _, option := range options {
@@ -312,6 +316,12 @@ func NewClient(options ...Option) (*Client, error) {
 	if c.http == nil {
 		c.http = http.DefaultClient
 	}
+	if cfg.shared != nil {
+		c.shared = newSharedQuota(cfg.shared, limits, c.raiseCooldown)
+		if cfg.sharedHook != nil {
+			cfg.sharedHook(c.shared)
+		}
+	}
 	go c.schedule(limits, buckets)
 	return c, nil
 }
@@ -320,16 +330,22 @@ func NewClient(options ...Option) (*Client, error) {
 func (c *Client) QueueLen() int { return len(c.queuedSlots) }
 
 // Pause extends the client-wide cooldown by d from now. The cap set by
-// WithMaxRetryAfter does not apply to it.
+// WithMaxRetryAfter does not apply to it. With a shared quota it holds back every
+// client that shares it.
 func (c *Client) Pause(d time.Duration) {
 	if d <= 0 {
 		return
 	}
+	until := time.Now().Add(d)
 	c.lifecycleMu.Lock()
-	if !c.closing {
-		c.setCooldown(time.Now().Add(d))
+	closing := c.closing
+	if !closing {
+		c.setCooldown(until)
 	}
 	c.lifecycleMu.Unlock()
+	if c.shared != nil && !closing {
+		c.publishCooldown(until)
+	}
 	select {
 	case c.cooldownChanged <- struct{}{}:
 	default:
@@ -495,16 +511,26 @@ func (c *Client) Close() {
 func (c *Client) HTTPClient() *http.Client { return c.http }
 
 func (c *Client) setCooldown(until time.Time) {
+	c.raiseCooldown(until)
+	c.signalCooldown()
+}
+
+func (c *Client) raiseCooldown(until time.Time) {
 	c.cooldownMu.Lock()
 	if until.After(c.cooldown) {
 		c.cooldown = until
 	}
 	c.cooldownMu.Unlock()
+}
+
+// signalCooldown makes the scheduler look at the cooldown again.
+func (c *Client) signalCooldown() {
 	select {
 	case c.cooldownChanged <- struct{}{}:
 	default:
 	}
 }
+
 func (c *Client) cooldownUntil() time.Time {
 	c.cooldownMu.Lock()
 	defer c.cooldownMu.Unlock()
