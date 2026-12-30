@@ -265,6 +265,17 @@ func TestNewClientRejectsInvalidLimits(t *testing.T) {
 		{name: "bad-burst", option: WithTokenBucket("bad-burst", TokenBucket{
 			Capacity: 5, Refill: 1, Period: time.Second, Burst: &BurstPool{Capacity: 5},
 		})},
+		{name: "windows-no-limit", option: WithWindowLimit("windows-no-limit", RateLimit{Window: time.Second})},
+		{name: "negative-guard", option: WithWindowLimit("negative-guard", RateLimit{Limit: 1, Window: time.Second, Guard: -1})},
+		{name: "overflow-no-limit", option: WithWindowLimit("overflow-no-limit", RateLimit{
+			Limit: 1, Window: time.Second, Overflow: &OverflowWindow{Window: time.Minute},
+		})},
+		{name: "overflow-no-window", option: WithWindowLimit("overflow-no-window", RateLimit{
+			Limit: 1, Window: time.Second, Overflow: &OverflowWindow{Limit: 1},
+		})},
+		{name: "overflow-negative-guard", option: WithWindowLimit("overflow-negative-guard", RateLimit{
+			Limit: 1, Window: time.Second, Overflow: &OverflowWindow{Limit: 1, Window: time.Minute, Guard: -1},
+		})},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

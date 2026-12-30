@@ -120,6 +120,8 @@ type usage struct {
 	starts []time.Time
 	costs  []int
 	total  int
+	// overflow takes what the window has no room for. It is nil without one.
+	overflow *overflowUsage
 }
 
 // scheduler is the queue and quota state behind a Client. Only the goroutine
@@ -152,6 +154,9 @@ func newScheduler(c *Client, limits []RateLimit, configs []TokenBucket) *schedul
 	}
 	for i, l := range limits {
 		s.windows[i].limit = l
+		if l.Overflow != nil {
+			s.windows[i].overflow = newOverflowUsage(*l.Overflow, time.Now())
+		}
 	}
 	for i, b := range configs {
 		now := time.Now()
@@ -272,7 +277,7 @@ func (s *scheduler) admit(now time.Time, pass *passStats) {
 func (s *scheduler) nextEligible(now time.Time, pass *passStats) int {
 	for i, candidate := range s.queue {
 		pass.scanned++
-		if allowedCost(s.windows, candidate.hints.EstimatedCost) && bucketsAllowedCost(s.buckets, candidate.hints.EstimatedCost, candidate.hints.Priority, now) {
+		if windowsAllowedCost(s.windows, candidate.hints.EstimatedCost, candidate.hints.Priority, now) && bucketsAllowedCost(s.buckets, candidate.hints.EstimatedCost, candidate.hints.Priority, now) {
 			return i
 		}
 	}
@@ -291,10 +296,7 @@ func (s *scheduler) start(idx int, now time.Time, pass *passStats) bool {
 	j := s.queue[idx]
 	s.queue = append(s.queue[:idx], s.queue[idx+1:]...)
 	for i := range s.windows {
-		w := &s.windows[i]
-		w.starts = append(w.starts, now)
-		w.costs = append(w.costs, j.hints.EstimatedCost)
-		w.total += j.hints.EstimatedCost
+		s.windows[i].charge(now, j.hints.EstimatedCost, j.hints.Priority)
 	}
 	consumeBucketsCost(s.buckets, now, j.hints.EstimatedCost)
 	<-c.queuedSlots
@@ -518,8 +520,9 @@ func beforeAt(a, b *job, now time.Time, aging time.Duration) bool {
 	return a.sequence < b.sequence
 }
 
+// expire drops what no longer counts against the window or its overflow.
 func (u *usage) expire(now time.Time) {
-	cutoff := now.Add(-u.limit.Window)
+	cutoff := now.Add(-u.span())
 	i := 0
 	for i < len(u.starts) && !u.starts[i].After(cutoff) {
 		cost := 1
@@ -537,22 +540,118 @@ func (u *usage) expire(now time.Time) {
 		}
 		u.costs = append(u.costs[:0], u.costs[costsExpired:]...)
 	}
+	if u.overflow != nil {
+		u.overflow.window.expire(now)
+	}
+}
+
+// span is how long a request counts against the window.
+func (u *usage) span() time.Duration { return u.limit.Window + u.limit.Guard }
+
+func (u *usage) used() int {
+	if len(u.costs) == 0 {
+		return len(u.starts)
+	}
+	return u.total
+}
+
+// fits reports whether the window itself, without its overflow, has room for cost.
+func (u *usage) fits(cost int) bool { return u.used()+cost <= u.limit.Limit }
+
+func (u *usage) add(now time.Time, cost int) {
+	u.starts = append(u.starts, now)
+	u.costs = append(u.costs, cost)
+	u.total += cost
+}
+
+// charge counts an admitted request against the window while that has room, and
+// else against its overflow.
+func (u *usage) charge(now time.Time, cost int, priority Priority) {
+	if u.overflow != nil && !u.fits(cost) {
+		u.overflow.charge(now, cost, priority)
+		return
+	}
+	u.add(now, cost)
+}
+
+// overflowUsage is the state of an OverflowWindow.
+type overflowUsage struct {
+	window       usage
+	reserveBelow Priority
+	// nextReserved is when a request below reserveBelow may be admitted again.
+	nextReserved time.Time
+}
+
+// newOverflowUsage returns the state for config, used up as of now.
+func newOverflowUsage(config OverflowWindow, now time.Time) *overflowUsage {
+	o := &overflowUsage{
+		window:       usage{limit: RateLimit{Limit: config.Limit, Window: config.Window, Guard: config.Guard}},
+		reserveBelow: config.ReserveBelow,
+	}
+	o.window.add(now, config.Limit)
+	return o
+}
+
+// room returns how much of the window must be left to admit a request. Below the
+// reserved priority that is half of it, but never less than the request costs. A
+// request that costs more than half can so still be admitted, once enough is left.
+func (o *overflowUsage) room(cost int, priority Priority) int {
+	if priority < o.reserveBelow {
+		return max(cost, o.window.limit.Limit-o.window.limit.Limit/2)
+	}
+	return cost
+}
+
+func (o *overflowUsage) allows(cost int, priority Priority, now time.Time) bool {
+	if priority < o.reserveBelow && now.Before(o.nextReserved) {
+		return false
+	}
+	return o.window.fits(o.room(cost, priority))
+}
+
+func (o *overflowUsage) charge(now time.Time, cost int, priority Priority) {
+	o.window.add(now, cost)
+	if priority < o.reserveBelow {
+		share := float64(cost) / float64(o.window.limit.Limit)
+		o.nextReserved = now.Add(time.Duration(math.Ceil(share * float64(o.window.span()))))
+	}
+}
+
+// admissionWait returns how long until the overflow allows a request that it does
+// not allow now. It reports false if it never will, because cost is over its limit.
+func (o *overflowUsage) admissionWait(cost int, priority Priority, now time.Time) (time.Duration, bool) {
+	if cost > o.window.limit.Limit {
+		return 0, false
+	}
+	wait, _ := o.window.releaseWait(o.room(cost, priority), now)
+	if priority < o.reserveBelow {
+		wait = max(wait, o.nextReserved.Sub(now))
+	}
+	return wait, true
 }
 
 func allowed(windows []usage) bool {
 	return allowedCost(windows, 1)
 }
+
+// allowedCost reports whether every window has room for cost, for a request that
+// no overflow is reserved from.
 func allowedCost(windows []usage, cost int) bool {
-	for _, u := range windows {
-		total := u.total
-		if len(u.costs) == 0 {
-			total = len(u.starts)
-		}
-		if total+cost > u.limit.Limit {
+	return windowsAllowedCost(windows, cost, PriorityCritical, time.Time{})
+}
+
+func windowsAllowedCost(windows []usage, cost int, priority Priority, now time.Time) bool {
+	for i := range windows {
+		if !windows[i].allows(cost, priority, now) {
 			return false
 		}
 	}
 	return true
+}
+
+// allows reports whether the window or its overflow has room for the request.
+func (u *usage) allows(cost int, priority Priority, now time.Time) bool {
+	return u.fits(cost) || (u.overflow != nil && u.overflow.allows(cost, priority, now))
 }
 
 func queueAdmissionWait(queue []*job, ws []usage, bs []bucketState, cooldown, now time.Time) (time.Duration, bool) {
@@ -576,7 +675,7 @@ func admissionWaitCost(ws []usage, bs []bucketState, cost int, priority Priority
 	var wait time.Duration
 	blocked := false
 	for i := range ws {
-		if d, ok := ws[i].admissionWait(cost, now); ok && (!blocked || d > wait) {
+		if d, ok := ws[i].admissionWait(cost, priority, now); ok && (!blocked || d > wait) {
 			wait, blocked = d, true
 		}
 	}
@@ -588,14 +687,26 @@ func admissionWaitCost(ws []usage, bs []bucketState, cost int, priority Priority
 	return wait, blocked
 }
 
-// admissionWait returns how long until enough of the window expires to fit
-// cost. It reports false if the window is not blocking the request.
-func (u *usage) admissionWait(cost int, now time.Time) (time.Duration, bool) {
-	total := u.total
-	if len(u.costs) == 0 {
-		total = len(u.starts)
+// admissionWait returns how long until the window or its overflow, whichever is
+// sooner, has room for cost. It reports false if the window is not blocking the
+// request.
+func (u *usage) admissionWait(cost int, priority Priority, now time.Time) (time.Duration, bool) {
+	if u.allows(cost, priority, now) {
+		return 0, false
 	}
-	needed := total + cost - u.limit.Limit
+	wait, blocked := u.releaseWait(cost, now)
+	if u.overflow != nil {
+		if d, ok := u.overflow.admissionWait(cost, priority, now); ok && (!blocked || d < wait) {
+			wait, blocked = d, true
+		}
+	}
+	return wait, blocked
+}
+
+// releaseWait returns how long until enough of the window itself expires to fit
+// cost. It reports false if cost fits already or never will.
+func (u *usage) releaseWait(cost int, now time.Time) (time.Duration, bool) {
+	needed := u.used() + cost - u.limit.Limit
 	if needed <= 0 {
 		return 0, false
 	}
@@ -607,7 +718,7 @@ func (u *usage) admissionWait(cost int, now time.Time) (time.Duration, bool) {
 		}
 		released += entryCost
 		if released >= needed {
-			return s.Add(u.limit.Window).Sub(now), true
+			return s.Add(u.span()).Sub(now), true
 		}
 	}
 	return 0, false
@@ -646,9 +757,12 @@ func (b *bucketState) admissionWait(cost int, priority Priority, now time.Time) 
 	return wait, blocked
 }
 
-// refillWait returns how long a bucket takes to gain the given tokens.
+// refillWait returns how long a bucket takes to gain the given tokens, rounded up
+// to a whole nanosecond. Rounded down, a bucket that is a rounding error short of
+// a token would have a wait of zero while it still blocks the request, and the
+// scheduler would run pass after pass until the clock moved.
 func refillWait(tokens float64, refill int, period time.Duration) time.Duration {
-	return time.Duration(tokens * period.Seconds() / float64(refill) * float64(time.Second))
+	return time.Duration(math.Ceil(tokens * period.Seconds() / float64(refill) * float64(time.Second)))
 }
 
 func waitDuration(windows []usage, now time.Time) (time.Duration, bool) {

@@ -37,11 +37,36 @@ const defaultMaxInFlightRequests = 16
 // on the next 429.
 const defaultMaxRetryAfter = 5 * time.Minute
 
-// RateLimit permits Limit requests in each rolling Window.
+// RateLimit permits Limit requests in each rolling Window. Guard and Overflow
+// are optional and are set with WithWindowLimit.
 type RateLimit struct {
 	Name   string
 	Limit  int
 	Window time.Duration
+	// Guard is how much longer than Window a request counts. Requests do not all
+	// take the same time to reach the server, so two that leave a full window
+	// apart can arrive closer together than that. Zero means no guard.
+	Guard time.Duration
+	// Overflow, if set, is a second window for requests that find this one full.
+	Overflow *OverflowWindow
+}
+
+// OverflowWindow is a second window that a request counts against only when the
+// first one has no room for it. A request's cost is counted wholly in one of
+// them.
+//
+// It counts as used up when the client is created, because an earlier process may
+// have used it, so it first admits a request after Window and Guard have passed.
+type OverflowWindow struct {
+	Limit  int
+	Window time.Duration
+	// Guard is how much longer than Window a request counts, as in RateLimit.
+	Guard time.Duration
+	// ReserveBelow keeps about half of the window for requests at or above this
+	// priority. A request below it is admitted only while at least half of Limit
+	// is left, and such requests are spaced so that together they use no more than
+	// Limit per Window. The zero value reserves nothing.
+	ReserveBelow Priority
 }
 
 // TokenBucket permits Capacity requests initially and refills one token every
@@ -172,9 +197,42 @@ func WithRateLimit(name string, limit int, window time.Duration) Option {
 	}
 }
 
+// WithWindowLimit adds a rolling-window limit with the optional parts of
+// RateLimit: a guard, and an overflow window for what the first has no room for.
+// It suits a server that counts requests in fixed windows. Without the optional
+// parts it is the same as WithRateLimit.
+//
+// NewClient returns ErrInvalidConfig unless Limit and Window are positive and
+// Guard is not negative, for the limit and for its Overflow when one is set. The
+// name replaces limit.Name. The Overflow is copied, so later changes to it do not
+// affect the client.
+func WithWindowLimit(name string, limit RateLimit) Option {
+	limit.Name = name
+	if limit.Overflow != nil {
+		overflow := *limit.Overflow
+		limit.Overflow = &overflow
+	}
+	return func(cfg *clientConfig) {
+		cfg.limits = append(cfg.limits, limit)
+	}
+}
+
 func (l RateLimit) validate() error {
 	if l.Limit <= 0 || l.Window <= 0 {
 		return fmt.Errorf("%w: rate limit %q needs a positive limit and window, got %d per %v", ErrInvalidConfig, l.Name, l.Limit, l.Window)
+	}
+	if l.Guard < 0 {
+		return fmt.Errorf("%w: rate limit %q needs a guard that is not negative, got %v", ErrInvalidConfig, l.Name, l.Guard)
+	}
+	o := l.Overflow
+	if o == nil {
+		return nil
+	}
+	if o.Limit <= 0 || o.Window <= 0 {
+		return fmt.Errorf("%w: overflow of rate limit %q needs a positive limit and window, got %d per %v", ErrInvalidConfig, l.Name, o.Limit, o.Window)
+	}
+	if o.Guard < 0 {
+		return fmt.Errorf("%w: overflow of rate limit %q needs a guard that is not negative, got %v", ErrInvalidConfig, l.Name, o.Guard)
 	}
 	return nil
 }
@@ -224,8 +282,12 @@ func NewClient(options ...Option) (*Client, error) {
 	}
 	maxQuotaCost := 0
 	for _, l := range limits {
-		if maxQuotaCost == 0 || l.Limit < maxQuotaCost {
-			maxQuotaCost = l.Limit
+		limit := l.Limit
+		if l.Overflow != nil {
+			limit = max(limit, l.Overflow.Limit)
+		}
+		if maxQuotaCost == 0 || limit < maxQuotaCost {
+			maxQuotaCost = limit
 		}
 	}
 	for _, b := range buckets {

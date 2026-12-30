@@ -52,7 +52,7 @@ A deadline only affects ordering. It does not cancel a request that misses it; u
 
 ### Options and behavior
 
-`NewClient` returns an error wrapping `ErrInvalidConfig`, and no client, if any rate limit, token bucket, or burst pool has a zero or negative limit, capacity, refill, window, or period. The error names every offending limit. A limit is never dropped silently, because that would leave the client enforcing less than was asked for.
+`NewClient` returns an error wrapping `ErrInvalidConfig`, and no client, if any rate limit, overflow window, token bucket, or burst pool has a zero or negative limit, capacity, refill, window, or period, or a negative guard. The error names every offending limit. A limit is never dropped silently, because that would leave the client enforcing less than was asked for.
 
 `WithPriorityAging` controls how often a queued request gains one priority level. It defaults to 30 seconds. Pass zero or a negative duration to disable aging and keep strict priorities; with aging disabled, low-priority requests can wait indefinitely while higher-priority work fills the limit. Context cancellation still ends a wait. For example, `httplane.WithPriorityAging(5 * time.Minute)` promotes a waiting request once every five minutes.
 
@@ -71,6 +71,35 @@ httplane.WithTokenBucket("api", httplane.TokenBucket{
 })
 ```
 
+### Servers that count in fixed windows
+
+Some servers count requests in fixed windows: a window opens with the first request in it, takes so many, and gives them all back at once when it ends. `WithWindowLimit` is a rolling-window limit with two optional parts for such a server:
+
+```go
+httplane.WithWindowLimit("api", httplane.RateLimit{
+	Limit: 2, Window: time.Second, Guard: 25 * time.Millisecond,
+	Overflow: &httplane.OverflowWindow{
+		Limit: 30, Window: time.Minute, Guard: 250 * time.Millisecond,
+		ReserveBelow: httplane.PriorityNormal,
+	},
+})
+```
+
+- **`Guard`** counts each request for a little longer than the window. One request may travel slowly and the next fast, so two that leave a window apart can arrive closer together than that. Start with the usual variation in travel time: too little gets requests refused, and too much wastes part of every window.
+- **`Overflow`** is a second window for requests that find the first one full. It is not a further limit on every request, as a second `WithRateLimit` would be. A request's cost is counted wholly in one of the two, so a request may cost as much as the larger of them.
+- The overflow **counts as used up when the client is created**, because the process before a restart may have used it. It first admits a request after its window and guard have passed.
+- **`ReserveBelow`** keeps about half of the overflow for requests at or above that priority. Requests below it are admitted only while at least half of the overflow's limit is left, and are spaced so that together they use no more than its limit per window. As with a burst pool, aging does not change this check, and requests that should use the reserve need `WithPriority`.
+
+Without the optional parts it is the same as `WithRateLimit`.
+
+**Which to choose.** Use a token bucket when the server refills continuously, or when you want requests spread out. Use `WithWindowLimit` when the server counts in windows. A full token bucket admits its capacity at once and then what refills behind it, which within one window is more than the server takes. A rolling window never admits more than its limit within any window's length, wherever the server's own windows fall. In the simulation in `simulation_test.go`, against a server with the limits above, over 15 minutes in which it can take at most 2,250 requests:
+
+| Limit | Accepted | Refused (429) |
+|---|---|---|
+| Token bucket, 2 per second with a burst pool of 30 per minute | 1828 to 1840 | 336 to 347 |
+| `WithRateLimit`, 2 per second | 1744 to 1757 | 41 to 54 |
+| `WithWindowLimit` as above, without `ReserveBelow` | 2168 to 2175 | 3 to 8 |
+
 `WithCategory` and `WithCacheKey` store metadata only. They do not partition quotas, change ordering, cache responses, or deduplicate requests. `WithRetryPolicy` records caller-managed intent only; `Client.Do` does not apply its attempts or backoff and never replays requests automatically.
 
 ## Features
@@ -78,7 +107,7 @@ httplane.WithTokenBucket("api", httplane.TokenBucket{
 - **Multi-dimensional limits:** Support per-second, per-minute, hourly, and other quota windows.
 - **Scheduling hints:** Order requests by priority, deadline, expected duration, and caller-provided value.
 - **Worker coordination:** Multiple goroutines share one scheduler.
-- **Rolling-window limits:** Apply multiple configured request-start limits.
+- **Rolling-window limits:** Apply multiple configured request-start limits, with an optional guard and overflow window for servers that count in fixed windows.
 - **Bounded work:** Queue up to 128 waiting requests and run up to 16 HTTP requests concurrently by default. Configure these limits with `WithMaxQueuedRequests` and `WithMaxInFlightRequests`. `Do` returns `ErrQueueFull` when the waiting queue is full.
 - **Shutdown behavior:** After `Close`, new requests and queued requests rejected during shutdown return `ErrClientClosed`. Requests already in flight are allowed to finish.
 - **Context support:** Cancel queued requests and stop waiting when contexts expire.
