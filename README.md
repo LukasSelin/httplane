@@ -52,7 +52,7 @@ A deadline only affects ordering. It does not cancel a request that misses it; u
 
 ### Options and behavior
 
-`NewClient` returns an error wrapping `ErrInvalidConfig`, and no client, if any rate limit, overflow window, token bucket, or burst pool has a zero or negative limit, capacity, refill, window, or period, or a negative guard. The error names every offending limit. A limit is never dropped silently, because that would leave the client enforcing less than was asked for.
+`NewClient` returns an error wrapping `ErrInvalidConfig`, and no client, if any rate limit, overflow window, token bucket, or burst pool has a zero or negative limit, capacity, refill, window, or period, or a negative guard, or if `WithSharedQuota` is combined with a token bucket. The error names every offending limit. A limit is never dropped silently, because that would leave the client enforcing less than was asked for.
 
 `WithPriorityAging` controls how often a queued request gains one priority level. It defaults to 30 seconds. Pass zero or a negative duration to disable aging and keep strict priorities; with aging disabled, low-priority requests can wait indefinitely while higher-priority work fills the limit. Context cancellation still ends a wait. For example, `httplane.WithPriorityAging(5 * time.Minute)` promotes a waiting request once every five minutes.
 
@@ -100,6 +100,62 @@ Without the optional parts it is the same as `WithRateLimit`.
 | `WithRateLimit`, 2 per second | 1744 to 1757 | 41 to 54 |
 | `WithWindowLimit` as above, without `ReserveBelow` | 2168 to 2175 | 3 to 8 |
 
+### Sharing a limit between processes
+
+Many APIs limit by IP address, but a client counts only its own requests. When several processes on one machine call the same API, give their clients the same file with `WithSharedQuota`:
+
+```go
+client, err := httplane.NewClient(
+	httplane.WithWindowLimit("second", httplane.RateLimit{Limit: 10, Window: time.Second, Guard: 25 * time.Millisecond}),
+	httplane.WithWindowLimit("hour", httplane.RateLimit{Limit: 2000, Window: time.Hour, Guard: 250 * time.Millisecond}),
+	httplane.WithSharedQuota("/shared/example-api.quota", func(err error) {
+		if err != nil {
+			log.Print("counting alone: ", err)
+		} else {
+			log.Print("sharing again")
+		}
+	}),
+)
+```
+
+Use one file for each quota of the API. The folder, for example a Docker volume, must exist, and every process must be able to write in it: next to the file the client keeps a lock file, with `.lock` added to the name, and at times a temporary one, with `.tmp`.
+
+**What is shared.** The file records what was sent, when, at which quota cost and priority. Each client applies its own limits to all of it, so processes may have different ones. A cooldown from `Retry-After` or `Pause` holds back every client. The part of an overflow window below `ReserveBelow` is paced for all of them together. A new client counts what is in the file, so a restart forgets nothing. An overflow window counts as used up at the start only if the file does not go back far enough to tell.
+
+**What is not shared.**
+
+- **Order.** Priorities, deadlines and values rank requests within one client only. Between clients, whoever looks first after room opens takes what it can use, and **nothing promises a client a share**. Clients with the same limits and demand get about the same. One with a longer guard or a lower limit than the others sees room later than they do, and can get almost nothing while they are busy. Give the clients of one file the same limits and guards.
+- **Machines.** It works between processes on one machine. Different machines and network file systems are not supported.
+- **Token buckets.** `NewClient` returns `ErrInvalidConfig` for a token bucket with a shared quota. How full a bucket is depends on everything since it was last full, and the file does not go back that far.
+- **Other requests.** Only what these clients send is counted.
+
+**When the file fails.** Sharing never fails a request. If the file cannot be opened, locked within a second, read or written, the client goes on with its own count, on top of what it last knew of the others', and tries again every 5 seconds. When that works it adds what it sent meanwhile. Until then the others do not see its requests, so together they can exceed the limit. The callback is told when sharing stops and, with nil, when it works again. Without a callback nothing shows it.
+
+- A damaged or deleted file is reported and written anew at once from what the client knows. What others had sent just before may be missing, so overflow windows count as used up again.
+- A file that is not a quota file, or has a format version that the client does not know, is reported and never changed. Clients of two format versions so do not share; delete the file once all are updated.
+- If the clock is set back, what is in the file is moved back with it. A request then counts for at most one more window. If the clock is set forward, clients that start after that forget too early.
+
+**What it costs.** Each time a client admits requests it locks the file, reads what others added, appends 16 bytes for each request, and unlocks it before anything is sent. A client that waits for room does not touch the file; it knows from the last look when to look again. The file never exceeds 256 KiB. When it is full it is replaced by one of at most half that size, in which old requests are counted in coarser steps if they are many, always as later than they were. There is no fsync, so a power cut can lose the last moments. `BenchmarkSharedQuota`, one request at a time with a server that takes no time, on a 4-core Linux VM with ext4:
+
+| | Time for each request | Written for each request |
+|---|---|---|
+| Not shared | 8 µs | |
+| Shared, alone | 27 µs | 19 bytes |
+| Shared, 1 other process sending without a pause | 54 µs | 20 bytes |
+| Shared, 3 other processes sending without a pause | 107 µs | 21 bytes |
+
+In the simulation in `simulation_test.go`, against a server that takes 10 requests a second, 200 a minute and 2,000 an hour, over 90 minutes in which it can take at most 4,000, with guards of 25 ms on the second and 250 ms on the others:
+
+| Clients | Accepted | Refused (429) |
+|---|---|---|
+| One | 4000 | 0 |
+| Two or three, not shared | 4000 | 4000 for each client after the first |
+| Two or three, shared | 4000 | 0 |
+| One that is replaced by a new one after 45 minutes, not shared | 3970 | 30 |
+| The same, shared | 4000 | 0 |
+
+### Metadata
+
 `WithCategory` and `WithCacheKey` store metadata only. They do not partition quotas, change ordering, cache responses, or deduplicate requests. `WithRetryPolicy` records caller-managed intent only; `Client.Do` does not apply its attempts or backoff and never replays requests automatically.
 
 ## Features
@@ -108,6 +164,7 @@ Without the optional parts it is the same as `WithRateLimit`.
 - **Scheduling hints:** Order requests by priority, deadline, expected duration, and caller-provided value.
 - **Worker coordination:** Multiple goroutines share one scheduler.
 - **Rolling-window limits:** Apply multiple configured request-start limits, with an optional guard and overflow window for servers that count in fixed windows.
+- **Shared limits:** Let several processes on one machine keep to one limit together, through a file.
 - **Bounded work:** Queue up to 128 waiting requests and run up to 16 HTTP requests concurrently by default. Configure these limits with `WithMaxQueuedRequests` and `WithMaxInFlightRequests`. `Do` returns `ErrQueueFull` when the waiting queue is full.
 - **Shutdown behavior:** After `Close`, new requests and queued requests rejected during shutdown return `ErrClientClosed`. Requests already in flight are allowed to finish.
 - **Context support:** Cancel queued requests and stop waiting when contexts expire.
@@ -166,7 +223,7 @@ Multiple workers can safely use the same client and scheduler.
 ## Design principles
 
 - Built around Go's standard `net/http`.
-- One shared scheduler coordinates workers within a process.
+- One shared scheduler coordinates workers within a process. Between processes, only the count is shared.
 - Channel-based communication and explicit ownership of quota state.
 - API-agnostic: limits and policies are configurable.
 - Deterministic scheduling without requiring AI or external services.

@@ -135,6 +135,12 @@ type scheduler struct {
 	inFlight int
 	timer    *time.Timer
 	tick     <-chan time.Time
+
+	// The rest is used only with a shared quota.
+	limits   []RateLimit
+	admitted []*job    // Admitted in this pass, to be sent when that is on file.
+	counted  time.Time // The latest request in windows.
+	retryAt  time.Time // When to try sharing again. Zero while it works.
 }
 
 // passStats describes one scheduling pass for schedulerMetrics.
@@ -149,14 +155,9 @@ func newScheduler(c *Client, limits []RateLimit, configs []TokenBucket) *schedul
 	s := &scheduler{
 		client:  c,
 		queue:   make([]*job, 0),
-		windows: make([]usage, len(limits)),
+		windows: newWindows(limits, time.Now()),
 		buckets: make([]bucketState, len(configs)),
-	}
-	for i, l := range limits {
-		s.windows[i].limit = l
-		if l.Overflow != nil {
-			s.windows[i].overflow = newOverflowUsage(*l.Overflow, time.Now())
-		}
+		limits:  limits,
 	}
 	for i, b := range configs {
 		now := time.Now()
@@ -170,6 +171,19 @@ func newScheduler(c *Client, limits []RateLimit, configs []TokenBucket) *schedul
 	return s
 }
 
+// newWindows returns the state for limits before any request, with every overflow
+// used up as of now.
+func newWindows(limits []RateLimit, now time.Time) []usage {
+	windows := make([]usage, len(limits))
+	for i, l := range limits {
+		windows[i].limit = l
+		if l.Overflow != nil {
+			windows[i].overflow = newOverflowUsage(*l.Overflow, now)
+		}
+	}
+	return windows
+}
+
 // schedule owns all queue and quota state. Request execution happens concurrently
 // after its start has been admitted by every configured window.
 func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
@@ -178,6 +192,9 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 	defer func() {
 		if s.timer != nil {
 			s.timer.Stop()
+		}
+		if c.shared != nil {
+			s.flushShared()
 		}
 	}()
 	for {
@@ -198,7 +215,11 @@ func (c *Client) schedule(limits []RateLimit, configs []TokenBucket) {
 		// Submission sequence is the final tie-breaker, so every production job
 		// has a deterministic position without the extra work of a stable sort.
 		sort.Slice(s.queue, func(i, j int) bool { return beforeAt(s.queue[i], s.queue[j], now, c.priorityAging) })
-		s.admit(now, &pass)
+		if c.shared != nil {
+			now = s.admitShared(now, &pass)
+		} else {
+			s.admit(now, &pass)
+		}
 		s.armTimer(now)
 		if c.metrics != nil {
 			c.metrics.recordPass(time.Since(pass.started), pass.scanned, pass.admissions, pass.latencies, len(s.queue))
@@ -285,7 +306,7 @@ func (s *scheduler) nextEligible(now time.Time, pass *passStats) int {
 }
 
 // start charges the quota for the request at idx and runs it on its own
-// goroutine. It reports false, and starts nothing, if the client is closing.
+// goroutine. With a shared quota it leaves that to admitShared. It reports false, and starts nothing, if the client is closing.
 func (s *scheduler) start(idx int, now time.Time, pass *passStats) bool {
 	c := s.client
 	c.lifecycleMu.Lock()
@@ -307,7 +328,11 @@ func (s *scheduler) start(idx int, now time.Time, pass *passStats) bool {
 			pass.latencies = append(pass.latencies, time.Since(j.submittedAt))
 		}
 	}
-	go c.execute(j)
+	if c.shared != nil {
+		s.admitted = append(s.admitted, j)
+	} else {
+		go c.execute(j)
+	}
 	return true
 }
 
@@ -321,6 +346,10 @@ func (c *Client) execute(j *job) {
 	if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
 		if until, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now(), c.maxRetryAfter); ok {
 			c.setCooldown(until)
+			if c.shared != nil {
+				// An HTTP-date has no monotonic reading, which this needs.
+				c.publishCooldown(time.Now().Add(time.Until(until)))
+			}
 		}
 	}
 	if err != nil && resp != nil {
@@ -345,10 +374,17 @@ func (s *scheduler) armTimer(now time.Time) {
 		}
 	}
 	s.tick = nil
-	if len(s.queue) == 0 {
-		return
+	var wait time.Duration
+	ok := false
+	if len(s.queue) > 0 {
+		wait, ok = queueAdmissionWait(s.queue, s.windows, s.buckets, s.client.cooldownUntil(), now)
 	}
-	if wait, ok := queueAdmissionWait(s.queue, s.windows, s.buckets, s.client.cooldownUntil(), now); ok {
+	if !s.retryAt.IsZero() {
+		if retry := s.retryAt.Sub(now); !ok || retry < wait {
+			wait, ok = retry, true
+		}
+	}
+	if ok {
 		s.timer = time.NewTimer(wait - time.Since(now))
 		s.tick = s.timer.C
 	}
